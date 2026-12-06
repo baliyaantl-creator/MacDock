@@ -467,7 +467,7 @@ void SpotlightWindow::ExecuteSelected(int index) {
     Hide();
 
     if (item.kind == 0) {
-        Launcher::Launch(item.payload);
+        Launcher::LaunchAsync(item.payload);
     } else if (item.kind == 1) {
         CopyTextToClipboard(m_hwnd, item.payload);
     } else if (item.kind == 2) {
@@ -499,7 +499,7 @@ void SpotlightWindow::ExecuteSelected(int index) {
                 break;
         }
     } else if (item.kind == 3) {
-        Launcher::Launch(L"https://www.bing.com/search?q=" + item.payload);
+        Launcher::LaunchAsync(L"https://www.bing.com/search?q=" + item.payload);
     }
 }
 

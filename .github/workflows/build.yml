@@ -1,0 +1,31 @@
+name: Build MacDock (fixed)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build Release
+        shell: pwsh
+        run: |
+          .\build.ps1 -Config Release
+
+      - name: Verify output
+        shell: pwsh
+        run: |
+          if (!(Test-Path 'dist\MacDock.exe')) { throw 'dist\MacDock.exe not produced' }
+          Get-Item 'dist\MacDock.exe' | Format-List Name,Length,LastWriteTime
+
+      - name: Upload MacDock.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacDock-fixed-win64
+          path: dist/MacDock.exe
+          if-no-files-found: error

@@ -1138,7 +1138,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                         if (m_callbacks.onOpenNotificationCenter) m_callbacks.onOpenNotificationCenter();
                         break;
                     case kCtrlOpenWifiSettings:
-                        Launcher::Launch(L"ms-settings:network-wifi");
+                        Launcher::LaunchAsync(L"ms-settings:network-wifi");
                         break;
                     case kCtrlOpenLaunchpad:
                         if (m_callbacks.onOpenLaunchpad) m_callbacks.onOpenLaunchpad();

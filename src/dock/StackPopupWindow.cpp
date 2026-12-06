@@ -303,9 +303,9 @@ LRESULT StackPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             Hide();
             if (footer) {
-                Launcher::Launch(folder);
+                Launcher::LaunchAsync(folder);
             } else if (!chosen.empty()) {
-                Launcher::Launch(chosen);
+                Launcher::LaunchAsync(chosen);
             }
             return 0;
         }

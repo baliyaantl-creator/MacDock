@@ -244,7 +244,7 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
 
     m_settings.Initialize(hInst, m_comp, m_gfx, {
         [this](const DockConfig& updated, bool persist) { ApplyLiveConfig(updated, persist); },
-        []() { Launcher::Launch(DockConfig::ConfigPath()); },
+        []() { Launcher::LaunchAsync(DockConfig::ConfigPath()); },
         [this]() {
             DeleteFileW(DockConfig::ConfigPath().c_str());
             ReloadConfig(DockConfig::LoadOrCreateDefault());
@@ -1043,8 +1043,20 @@ void DockWindow::RefreshMusicSlotIfChanged() {
 }
 
 void DockWindow::RebuildVisuals() {
-    m_itemsLayer.Children().RemoveAll();
+    // 重建前强制清理拖拽瞬态：WM_DISPLAYCHANGE / DPI 变更等路径不会经过 CancelDrag，
+    // 若此时正处于拖拽中，旧 visual 会留在拖拽层永不更新（表现为某个图标“悬空”），
+    // 且 m_draggedItem 会指向随后被清空/销毁的 ItemEntry，造成悬垂指针。
     m_dragLayer.Children().RemoveAll();
+    m_draggedItem.reset();
+    m_dragPhase = DragPhase::None;
+    m_draggingRightModule = false;
+    m_dragOriginalSlot = -1;
+    m_insertGapSlot = -1;
+    m_dragDetached = false;
+    m_pressedIndex = -1;
+    m_insertGapWidth.Snap(0.0f);
+
+    m_itemsLayer.Children().RemoveAll();
     m_items.clear();
     m_musicTitleFmt = nullptr;
     m_musicLyricFmt = nullptr;
@@ -1827,8 +1839,14 @@ void DockWindow::UpdateDrag(float dipX, float dipY) {
 
 void DockWindow::FinishDrag(bool commit) {
     if (m_dragPhase != DragPhase::Active || !m_draggedItem) {
+        // 状态不一致时清空拖拽层，避免任何残留 visual 留在最上层。
+        m_dragLayer.Children().RemoveAll();
         m_dragPhase = DragPhase::None;
         m_draggingRightModule = false;
+        m_dragOriginalSlot = -1;
+        m_insertGapSlot = -1;
+        m_dragDetached = false;
+        m_insertGapWidth.Snap(0.0f);
         return;
     }
 
@@ -2473,7 +2491,7 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
         menu.push_back({kMenuCmdHideRightMod, L"从程序坞隐藏废纸篓", true, false, true, false});
 
         m_contextMenu.Show(anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale, [this](int id) {
-            if (id == kMenuCmdOpen) Launcher::Launch(L"shell:RecycleBinFolder");
+            if (id == kMenuCmdOpen) Launcher::LaunchAsync(L"shell:RecycleBinFolder");
             else if (id == kMenuCmdEmptyTrash) Launcher::EmptyRecycleBin(m_renderHwnd);
             else if (id == kMenuCmdMoveLeft) MoveRightModule(DockSlotKind::Trash, -1);
             else if (id == kMenuCmdMoveRight) MoveRightModule(DockSlotKind::Trash, 1);
@@ -2507,7 +2525,7 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
                                    m_stackPopup.Show(folder, title, anchorScreenX, anchorScreenY, m_theme,
                                                      m_dpiScale);
                                } else if (id == kMenuCmdOpenFolder) {
-                                   Launcher::Launch(folder);
+                                   Launcher::LaunchAsync(folder);
                                } else if (id == kMenuCmdChooseStackFolder) {
                                    ChooseDownloadsStackFolder();
                                } else if (id == kMenuCmdResetStackFolder) {
@@ -2586,7 +2604,7 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
                 return;
             }
             if (id == kMenuCmdOpen) {
-                Launcher::Launch(cfgCopy.target, cfgCopy.args);
+                Launcher::LaunchAsync(cfgCopy.target, cfgCopy.args);
             } else if (id == kMenuCmdOpenLocation) {
                 Launcher::OpenFileLocation(cfgCopy.target);
             } else if (id == kMenuCmdPinToggle) {
@@ -3354,6 +3372,19 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 KillTimer(hwnd, kTimerToastDispatch);
                 DispatchPendingNotifications();
             } else if (wParam == kTimerOcclusion) {
+                // 看门狗：拖拽/按压过程中如果 WM_LBUTTONUP 丢失（跨窗口丢捕获、安全桌面等），
+                // 空闲时 Step() 不会再被调用，图标会永久停留在拖拽层形成“悬空图标”。
+                // 这里以 260ms 周期兜底，发现鼠标已松开就立即回滚到原槽位。
+                if ((m_dragPhase != DragPhase::None || m_pressedIndex >= 0) &&
+                    (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) {
+                    if (m_dragPhase == DragPhase::Active) {
+                        CancelDrag();
+                    } else {
+                        m_dragPhase = DragPhase::None;
+                        m_pressedIndex = -1;
+                    }
+                    Wake();
+                }
                 CheckOcclusion();
                 m_taskbar.EnforceHidden();
                 PollBackgroundFeeds();
@@ -3520,12 +3551,12 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                             ShowPowerMenu(ax, ay);
                         }
                     } else if (item.kind == DockSlotKind::Trash) {
-                        Launcher::Launch(L"shell:RecycleBinFolder");
+                        Launcher::LaunchAsync(L"shell:RecycleBinFolder");
                     } else if (item.kind == DockSlotKind::Stack ||
                                (item.kind == DockSlotKind::Pinned && item.windows.empty() &&
                                 IsExistingDirectoryPath(item.config.target))) {
                         if (shiftHeld) {
-                            Launcher::Launch(item.config.target);
+                            Launcher::LaunchAsync(item.config.target);
                         } else if (static_cast<size_t>(hit) < m_layout.items.size()) {
                             const auto& l = m_layout.items[hit];
                             const int ax =
@@ -3555,7 +3586,9 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         } else if (HWND minimized = Launcher::ActivateOrToggleApp(hwnds)) {
                             TriggerMinimizeTrailForSlot(static_cast<size_t>(hit), minimized);
                         }
-                    } else if (Launcher::Launch(item.config.target, item.config.args)) {
+                    } else {
+                        // ShellExecuteEx/UWP 激活放在后台线程，避免目标应用启动缓慢或无响应时冻结 Dock。
+                        Launcher::LaunchAsync(item.config.target, item.config.args);
                         if (m_config.enableBounce) {
                             item.bouncesRemaining = 4;
                             item.bounceElapsed = 0.0f;

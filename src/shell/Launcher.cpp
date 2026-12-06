@@ -155,6 +155,15 @@ bool Launcher::Launch(const std::wstring& target, const std::wstring& args) {
     const std::wstring expanded = Str::ExpandEnv(target);
     const std::wstring workDir = Str::ParentDirectory(expanded);
 
+    // UWP / 商店应用必须优先走 IApplicationActivationManager：
+    // ShellExecuteEx 对 shell:AppsFolder\ 经常“返回成功但应用并未启动”，
+    // 且激活过程中可能长时间阻塞（点击 Dock 图标表现为没反应/卡死）。
+    if (_wcsnicmp(expanded.c_str(), L"shell:AppsFolder\\", 17) == 0) {
+        if (TryActivateUwpAumid(expanded.substr(17))) {
+            return true;
+        }
+    }
+
     if (TryShellExecute(expanded, args, workDir, nullptr)) {
         return true;
     }
@@ -174,29 +183,44 @@ bool Launcher::Launch(const std::wstring& target, const std::wstring& args) {
     return false;
 }
 
+void Launcher::LaunchAsync(const std::wstring& target, const std::wstring& args) {
+    if (target.empty()) return;
+    try {
+        std::thread([target, args]() {
+            // UWP 激活与部分 Shell 扩展需要本线程初始化 COM。
+            const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+            Launch(target, args);
+            if (SUCCEEDED(hr)) CoUninitialize();
+        }).detach();
+    } catch (...) {
+        // 极端情况下线程创建失败：退回同步启动，至少保证功能可用。
+        Launch(target, args);
+    }
+}
+
 bool Launcher::ActivateWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return false;
 
     if (IsIconic(hwnd)) {
         ShowWindowAsync(hwnd, SW_RESTORE);
     }
+    if (GetForegroundWindow() == hwnd) return true;
 
-    const HWND fg = GetForegroundWindow();
-    const DWORD fgThread = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
-    const DWORD curThread = GetCurrentThreadId();
-
-    bool attached = false;
-    if (fgThread != 0 && fgThread != curThread) {
-        attached = AttachThreadInput(curThread, fgThread, TRUE) != FALSE;
+    if (SetForegroundWindow(hwnd) != FALSE && GetForegroundWindow() == hwnd) {
+        return true;
     }
 
+    // 使用 SwitchToThisWindow（与 Alt+Tab 相同的系统路径）绕过前台锁。
+    // 切勿使用 AttachThreadInput：目标进程消息循环无响应时，附加输入队列会把
+    // Dock 自己的输入队列一起挂死，表现为点击 Dock 后整个桌面卡死。
+    using SwitchToThisWindowFn = void(WINAPI*)(HWND, BOOL);
+    static SwitchToThisWindowFn switchToThisWindow = reinterpret_cast<SwitchToThisWindowFn>(
+        GetProcAddress(GetModuleHandleW(L"user32.dll"), "SwitchToThisWindow"));
+    if (switchToThisWindow) {
+        switchToThisWindow(hwnd, TRUE);
+    }
     BringWindowToTop(hwnd);
-    const bool ok = SetForegroundWindow(hwnd) != FALSE;
-
-    if (attached) {
-        AttachThreadInput(curThread, fgThread, FALSE);
-    }
-    return ok;
+    return GetForegroundWindow() == hwnd;
 }
 
 bool Launcher::MinimizeWindow(HWND hwnd) {

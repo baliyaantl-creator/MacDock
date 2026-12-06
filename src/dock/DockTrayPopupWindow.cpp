@@ -536,10 +536,10 @@ LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                             if (m_callbacks.onOpenNotificationCenter) m_callbacks.onOpenNotificationCenter();
                             break;
                         case 5:
-                            Launcher::Launch(L"%WINDIR%\\System32\\Taskmgr.exe");
+                            Launcher::LaunchAsync(L"%WINDIR%\\System32\\Taskmgr.exe");
                             break;
                         case 6:
-                            Launcher::Launch(L"ms-settings:");
+                            Launcher::LaunchAsync(L"ms-settings:");
                             break;
                     }
                     return 0;

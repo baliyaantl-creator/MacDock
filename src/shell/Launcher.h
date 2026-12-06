@@ -8,6 +8,10 @@ namespace Launcher {
 // 启动应用、文件、文件夹、快捷方式、UWP (shell:AppsFolder\...) 或协议 URI (ms-settings: 等)。
 bool Launch(const std::wstring& target, const std::wstring& args = L"");
 
+// 非阻塞启动：将 ShellExecuteEx / UWP 激活放到后台线程执行。
+// Dock/菜单栏等 UI 点击路径必须使用此接口，避免商店应用激活或 Shell 卡顿时冻结整个消息循环。
+void LaunchAsync(const std::wstring& target, const std::wstring& args = L"");
+
 // 置顶并激活指定窗口（若已最小化自动恢复）。
 bool ActivateWindow(HWND hwnd);
 

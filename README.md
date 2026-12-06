@@ -19,6 +19,12 @@
 
 </div>
 
+> ⚠️ **非官方修复分支（Unofficial patch fork）**
+> 本仓库 fork 自 [wanghcongcong-lulu/MacDock](https://github.com/wanghcongcong-lulu/MacDock) v3.2.0，原作者 **爱运动的Cc**，采用 MIT 许可证。
+> 本分支仅包含以下 bug 修复：设置图标悬空、点击 Dock 应用卡死、Windows 10 托盘应用不显示。
+> 修改详情见 [修复说明.md](修复说明.md) 与 [NOTICE.md](NOTICE.md)。与原作者无隶属关系，不对原项目作任何商业背书。
+
+
 ---
 
 ## ✨ 为什么选择 MacDock？

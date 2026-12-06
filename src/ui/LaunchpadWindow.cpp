@@ -721,7 +721,7 @@ void LaunchpadWindow::ShowAppContextMenu(size_t appIdx, int screenX, int screenY
                             m_suppressDeactivateHide = false;
                             if (id == 1) {
                                 Hide();
-                                Launcher::Launch(target, args);
+                                Launcher::LaunchAsync(target, args);
                             } else if (id == 2) {
                                 Hide();
                                 Launcher::OpenFileLocation(target);
@@ -831,7 +831,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     args = app.args;
                 }
                 Hide();
-                Launcher::Launch(target, args);
+                Launcher::LaunchAsync(target, args);
                 return 0;
             }
             if (wParam == VK_BACK && !m_query.empty()) {
@@ -968,7 +968,7 @@ LRESULT LaunchpadWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                     args = app.args;
                 }
                 Hide();
-                Launcher::Launch(target, args);
+                Launcher::LaunchAsync(target, args);
             } else {
                 Hide();
             }

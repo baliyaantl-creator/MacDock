@@ -656,10 +656,10 @@ void MenuBarWindow::ShowLogoMenu(int screenX, int screenY) {
                 if (m_callbacks.onOpenPreferences) m_callbacks.onOpenPreferences();
                 break;
             case 3:
-                Launcher::Launch(L"ms-settings:");
+                Launcher::LaunchAsync(L"ms-settings:");
                 break;
             case 4:
-                Launcher::Launch(L"%WINDIR%\\System32\\Taskmgr.exe");
+                Launcher::LaunchAsync(L"%WINDIR%\\System32\\Taskmgr.exe");
                 break;
             case 5:
                 if (m_callbacks.onToggleNativeTaskbar) m_callbacks.onToggleNativeTaskbar();
@@ -766,19 +766,19 @@ void MenuBarWindow::ShowGoMenu(int screenX, int screenY) {
                 if (m_callbacks.onToggleSpotlight) m_callbacks.onToggleSpotlight();
                 break;
             case 2:
-                Launcher::Launch(Str::KnownFolder(FOLDERID_Desktop));
+                Launcher::LaunchAsync(Str::KnownFolder(FOLDERID_Desktop));
                 break;
             case 3:
-                Launcher::Launch(Str::KnownFolder(FOLDERID_Documents));
+                Launcher::LaunchAsync(Str::KnownFolder(FOLDERID_Documents));
                 break;
             case 4:
-                Launcher::Launch(Str::KnownFolder(FOLDERID_Downloads));
+                Launcher::LaunchAsync(Str::KnownFolder(FOLDERID_Downloads));
                 break;
             case 5:
-                Launcher::Launch(L"shell:MyComputerFolder");
+                Launcher::LaunchAsync(L"shell:MyComputerFolder");
                 break;
             case 6:
-                Launcher::Launch(L"shell:RecycleBinFolder");
+                Launcher::LaunchAsync(L"shell:RecycleBinFolder");
                 break;
         }
     });
