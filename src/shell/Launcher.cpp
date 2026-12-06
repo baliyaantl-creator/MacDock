@@ -155,8 +155,8 @@ void RestoreWindowPreservingState(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd) || !IsIconic(hwnd)) return;
     WINDOWPLACEMENT wp{};
     wp.length = sizeof(wp);
-    const bool placementMax = GetWindowPlacement(hwnd, &wp) != FALSE &&
-                              (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
+    const bool placementOk = GetWindowPlacement(hwnd, &wp) != FALSE;
+    const bool placementMax = placementOk && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
     // 部分应用（Chromium/Electron 等）最小化后不会设置 WPF_RESTORETOMAXIMIZED，
     // 但会保留 WS_MAXIMIZE 样式位，作为兜底判断。
     const bool styleMax = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZE) != 0;
@@ -164,12 +164,36 @@ void RestoreWindowPreservingState(HWND hwnd) {
     LOG(L"Launcher: restore hwnd=%p placementMax=%d styleMax=%d flags=0x%X showCmd=%d action=%s",
         hwnd, placementMax ? 1 : 0, styleMax ? 1 : 0, wp.flags, wp.showCmd,
         wasMaximized ? L"MAXIMIZE" : L"RESTORE");
+
     if (wasMaximized) {
+        // 直接修改 WINDOWPLACEMENT 的 showCmd 强制最大化；有些应用会忽略单独一次
+        // SW_SHOWMAXIMIZED，SetWindowPlacement 通常能覆盖其自身的窗口状态恢复逻辑。
+        if (placementOk) {
+            WINDOWPLACEMENT force = wp;
+            force.showCmd = SW_SHOWMAXIMIZED;
+            force.flags &= ~WPF_RESTORETOMAXIMIZED;
+            SetWindowPlacement(hwnd, &force);
+        }
         ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
-        // 个别应用会忽略 SW_SHOWMAXIMIZED；再补一次 SW_MAXIMIZE（已最大化时是无操作）。
         ShowWindowAsync(hwnd, SW_MAXIMIZE);
     } else {
         ShowWindowAsync(hwnd, SW_RESTORE);
+    }
+
+    // 个别应用会在恢复后立刻把自己的状态改回普通大小；延迟检查并补一次最大化。
+    try {
+        std::thread([hwnd, wasMaximized]() {
+            Sleep(120);
+            if (!IsWindow(hwnd)) return;
+            const bool iconic = IsIconic(hwnd) != FALSE;
+            const bool zoomed = IsZoomed(hwnd) != FALSE;
+            LOG(L"Launcher: restore followup hwnd=%p iconic=%d zoomed=%d forced=%d", hwnd,
+                iconic ? 1 : 0, zoomed ? 1 : 0, wasMaximized ? 1 : 0);
+            if (wasMaximized && !iconic && !zoomed) {
+                ShowWindowAsync(hwnd, SW_MAXIMIZE);
+            }
+        }).detach();
+    } catch (...) {
     }
 }
 
@@ -282,7 +306,25 @@ HWND Launcher::ActivateOrToggleApp(const std::vector<HWND>& hwnds) {
             return nullptr;
         }
     }
-    ActivateWindow(valid[0]);
+
+    // 所有窗口都最小化时，优先恢复“最大化后最小化”的那个窗口，
+    // 避免多窗口应用先恢复了一个普通大小的小窗口，看起来像是丢失最大化状态。
+    HWND maximizedCandidate = nullptr;
+    for (HWND h : valid) {
+        WINDOWPLACEMENT wp{};
+        wp.length = sizeof(wp);
+        const bool maxed =
+            (GetWindowPlacement(h, &wp) != FALSE && (wp.flags & WPF_RESTORETOMAXIMIZED) != 0) ||
+            (GetWindowLongPtrW(h, GWL_STYLE) & WS_MAXIMIZE) != 0;
+        if (maxed) {
+            maximizedCandidate = h;
+            break;
+        }
+    }
+    HWND chosen = maximizedCandidate ? maximizedCandidate : valid[0];
+    LOG(L"Launcher: activate app windows=%zu chosen=%p maximizedCandidate=%d", valid.size(), chosen,
+        maximizedCandidate ? 1 : 0);
+    ActivateWindow(chosen);
     return nullptr;
 }
 
