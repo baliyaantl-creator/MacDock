@@ -155,9 +155,22 @@ void RestoreWindowPreservingState(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd) || !IsIconic(hwnd)) return;
     WINDOWPLACEMENT wp{};
     wp.length = sizeof(wp);
-    const bool wasMaximized = GetWindowPlacement(hwnd, &wp) != FALSE &&
+    const bool placementMax = GetWindowPlacement(hwnd, &wp) != FALSE &&
                               (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
-    ShowWindowAsync(hwnd, wasMaximized ? SW_SHOWMAXIMIZED : SW_RESTORE);
+    // 部分应用（Chromium/Electron 等）最小化后不会设置 WPF_RESTORETOMAXIMIZED，
+    // 但会保留 WS_MAXIMIZE 样式位，作为兜底判断。
+    const bool styleMax = (GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_MAXIMIZE) != 0;
+    const bool wasMaximized = placementMax || styleMax;
+    LOG(L"Launcher: restore hwnd=%p placementMax=%d styleMax=%d flags=0x%X showCmd=%d action=%s",
+        hwnd, placementMax ? 1 : 0, styleMax ? 1 : 0, wp.flags, wp.showCmd,
+        wasMaximized ? L"MAXIMIZE" : L"RESTORE");
+    if (wasMaximized) {
+        ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
+        // 个别应用会忽略 SW_SHOWMAXIMIZED；再补一次 SW_MAXIMIZE（已最大化时是无操作）。
+        ShowWindowAsync(hwnd, SW_MAXIMIZE);
+    } else {
+        ShowWindowAsync(hwnd, SW_RESTORE);
+    }
 }
 
 }  // namespace

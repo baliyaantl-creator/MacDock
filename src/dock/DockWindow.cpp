@@ -1581,7 +1581,7 @@ void DockWindow::PollBackgroundFeeds() {
 
 void DockWindow::CheckOcclusion() {
     if (!m_config.smartHide && !m_config.hideOnFullscreen) {
-        if (m_occludedHide || m_fullscreenActive) {
+        if (!m_postLaunchHide && (m_occludedHide || m_fullscreenActive)) {
             m_occludedHide = false;
             m_fullscreenActive = false;
             m_revealActive = false;
@@ -1615,8 +1615,9 @@ void DockWindow::CheckOcclusion() {
     const OcclusionState st = FullscreenDetector::Detect(m_monitor, dockRect);
     m_taskbar.SetFullscreenPaused(st.fullscreen);
 
-    const bool wantHide =
-        (m_config.hideOnFullscreen && st.fullscreen) || (m_config.smartHide && st.occluded);
+    const bool wantHide = m_postLaunchHide ||
+                          (m_config.hideOnFullscreen && st.fullscreen) ||
+                          (m_config.smartHide && st.occluded);
 
     if (wantHide != m_occludedHide || st.fullscreen != m_fullscreenActive) {
         m_occludedHide = wantHide;
@@ -3090,6 +3091,8 @@ bool DockWindow::Step(float dt) {
             m_revealActive = true;
             m_revealPending = false;
             m_revealHoldSec = 0.0f;
+            // 用户已主动触边唤出 Dock，恢复常规智能隐藏行为。
+            m_postLaunchHide = false;
         } else {
             animating = true;
         }
@@ -3366,6 +3369,17 @@ void DockWindow::SyncInputWindowBounds(const DockLayoutResult& layout) {
     m_lastInputRectPx = {left, top, right, bottom};
     SetWindowPos(m_inputHwnd, HWND_TOPMOST, left, top, std::max<LONG>(1, right - left),
                  std::max<LONG>(1, bottom - top), SWP_NOACTIVATE);
+}
+
+void DockWindow::BeginHideAfterLaunch() {
+    m_postLaunchHide = true;
+    m_occludedHide = true;
+    m_revealActive = true;
+    m_revealPending = false;
+    m_revealHoldSec = 0.0f;
+    m_hideCooldownSec = 0.0f;
+    m_pointerInside = false;
+    Wake();
 }
 
 void DockWindow::ApplyTheme(const Theme& theme) {
@@ -3708,6 +3722,7 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                         }
                     } else if (item.kind == DockSlotKind::Minimized) {
                         Launcher::ActivateWindow(item.minimizedHwnd);
+                        BeginHideAfterLaunch();
                     } else if (!item.windows.empty()) {
                         std::vector<HWND> hwnds;
                         for (const auto& w : item.windows) {
@@ -3726,10 +3741,14 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                             }
                         } else if (HWND minimized = Launcher::ActivateOrToggleApp(hwnds)) {
                             TriggerMinimizeTrailForSlot(static_cast<size_t>(hit), minimized);
+                        } else if (!hwnds.empty()) {
+                            // 应用窗口已被激活/切换，立即收起 Dock。
+                            BeginHideAfterLaunch();
                         }
                     } else {
                         // ShellExecuteEx/UWP 激活放在后台线程，避免目标应用启动缓慢或无响应时冻结 Dock。
                         Launcher::LaunchAsync(item.config.target, item.config.args);
+                        BeginHideAfterLaunch();
                         if (m_config.enableBounce) {
                             item.bouncesRemaining = 4;
                             item.bounceElapsed = 0.0f;

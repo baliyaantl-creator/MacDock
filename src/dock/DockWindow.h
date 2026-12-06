@@ -125,6 +125,8 @@ private:
     void DispatchPendingNotifications();
     void ApplyLayout(const DockLayoutResult& layout);
     void SyncInputWindowBounds(const DockLayoutResult& layout);
+    // 启动/激活应用后立即收起 Dock，并保持隐藏直到用户再次触边唤出。
+    void BeginHideAfterLaunch();
     void ApplyTheme(const Theme& theme);
     void Wake();
 
@@ -317,6 +319,8 @@ private:
     bool m_fullscreenActive = false;
     bool m_revealActive = false;
     bool m_revealPending = false;
+    // 从 Dock 启动/唤醒应用后强制收起，直到用户再次触边唤出 Dock。
+    bool m_postLaunchHide = false;
     float m_revealHoldSec = 0.0f;
     float m_hideCooldownSec = 0.0f;
     Spring m_hideProgress{0.0f, 0.0f, 0.0f};
