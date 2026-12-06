@@ -1,5 +1,8 @@
 #include "pch.h"
 
+#include <atomic>
+#include <commctrl.h>
+
 #include "core/MathUtil.h"
 #include "core/StringUtil.h"
 #include "shell/AppResolver.h"
@@ -352,6 +355,149 @@ bool TryInvokeInHwnd(IUIAutomation* uia, HWND rootHwnd, const std::wstring& targ
     return false;
 }
 
+// ---- 原生托盘右键菜单 ----
+
+// explorer 托盘 Toolbar 的按钮 dwData 指向的 TRAYDATA 头部（x64 偏移：hwnd/uID/callback）。
+#pragma pack(push, 1)
+struct TrayDataHead {
+    HWND hwnd;
+    UINT uID;
+    UINT uCallbackMessage;
+};
+#pragma pack(pop)
+
+struct NativeTrayButton {
+    HWND ownerHwnd = nullptr;
+    UINT uID = 0;
+    UINT callbackMessage = 0;
+    DWORD ownerPid = 0;
+    HWND toolbar = nullptr;
+    int index = -1;
+    RECT clientRect{};
+    std::wstring tooltip;
+};
+
+HWND FindAncestorByClass(HWND hwnd, const wchar_t* className) {
+    while (hwnd) {
+        wchar_t cls[64]{};
+        GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
+        if (_wcsicmp(cls, className) == 0) return hwnd;
+        hwnd = GetParent(hwnd);
+    }
+    return nullptr;
+}
+
+void CollectToolbarsDeep(HWND parent, std::vector<HWND>& out) {
+    if (!parent) return;
+    HWND child = nullptr;
+    while ((child = FindWindowExW(parent, child, nullptr, nullptr)) != nullptr) {
+        wchar_t cls[64]{};
+        GetClassNameW(child, cls, ARRAYSIZE(cls));
+        if (_wcsicmp(cls, L"ToolbarWindow32") == 0 &&
+            std::find(out.begin(), out.end(), child) == out.end()) {
+            out.push_back(child);
+        }
+        CollectToolbarsDeep(child, out);
+    }
+}
+
+void CollectToolbarTrayButtons(HWND toolbar, std::vector<NativeTrayButton>& out) {
+    if (!toolbar || !IsWindow(toolbar)) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(toolbar, &pid);
+    if (!pid) return;
+
+    HANDLE proc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE, FALSE, pid);
+    if (!proc) return;
+    constexpr SIZE_T kRemoteSize = 0x1000;
+    LPVOID remote = VirtualAllocEx(proc, nullptr, kRemoteSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (!remote) {
+        CloseHandle(proc);
+        return;
+    }
+
+    const int count = static_cast<int>(SendMessageW(toolbar, TB_BUTTONCOUNT, 0, 0));
+    for (int i = 0; i < count; ++i) {
+        TBBUTTON tb{};
+        SIZE_T read = 0;
+        if (!SendMessageW(toolbar, TB_GETBUTTON, i, reinterpret_cast<LPARAM>(remote))) continue;
+        if (!ReadProcessMemory(proc, remote, &tb, sizeof(tb), &read) || read != sizeof(tb)) continue;
+        if (!tb.dwData) continue;
+
+        TrayDataHead td{};
+        if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(tb.dwData), &td, sizeof(td), &read) ||
+            read != sizeof(td) || !td.hwnd) {
+            continue;
+        }
+
+        NativeTrayButton button;
+        button.ownerHwnd = td.hwnd;
+        button.uID = td.uID;
+        button.callbackMessage = td.uCallbackMessage;
+        button.toolbar = toolbar;
+        button.index = i;
+        GetWindowThreadProcessId(td.hwnd, &button.ownerPid);
+
+        RECT rc{};
+        if (SendMessageW(toolbar, TB_GETITEMRECT, i, reinterpret_cast<LPARAM>(remote))) {
+            if (ReadProcessMemory(proc, remote, &rc, sizeof(rc), &read) && read == sizeof(rc)) {
+                button.clientRect = rc;
+            }
+        }
+
+        wchar_t textBuf[MAX_PATH]{};
+        const LRESULT textLen =
+            SendMessageW(toolbar, TB_GETBUTTONTEXTW, tb.idCommand, reinterpret_cast<LPARAM>(remote));
+        if (textLen > 0) {
+            const SIZE_T chars = std::min<SIZE_T>(
+                static_cast<SIZE_T>(textLen) + 1, ARRAYSIZE(textBuf));
+            if (ReadProcessMemory(proc, remote, textBuf, chars * sizeof(wchar_t), &read)) {
+                textBuf[ARRAYSIZE(textBuf) - 1] = L'\0';
+                button.tooltip = textBuf;
+            }
+        }
+        out.push_back(std::move(button));
+    }
+
+    VirtualFreeEx(proc, remote, 0, MEM_RELEASE);
+    CloseHandle(proc);
+}
+
+std::wstring ProcessImagePathLower(DWORD pid) {
+    if (pid == 0) return {};
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return {};
+    wchar_t buf[MAX_PATH * 2]{};
+    DWORD len = ARRAYSIZE(buf);
+    std::wstring out;
+    if (QueryFullProcessImageNameW(h, 0, buf, &len) && len > 0) out.assign(buf, len);
+    CloseHandle(h);
+    return AppResolver::NormalizeLower(out);
+}
+
+bool NativeButtonMatchesApp(const NativeTrayButton& button, const BackgroundTrayApp& app) {
+    const std::wstring wantExe = AppResolver::NormalizeLower(app.exePath);
+    const std::wstring wantName =
+        AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
+    if ((!wantExe.empty() || !wantName.empty()) && button.ownerPid != 0) {
+        const std::wstring haveExe = ProcessImagePathLower(button.ownerPid);
+        if (!haveExe.empty()) {
+            if (haveExe == wantExe) return true;
+            const std::wstring haveName =
+                AppResolver::NormalizeLower(std::filesystem::path(haveExe).filename().wstring());
+            if (!wantName.empty() && haveName == wantName) return true;
+        }
+    }
+    if (!button.tooltip.empty()) {
+        const std::wstring tip = AppResolver::NormalizeLower(button.tooltip);
+        const std::wstring display = AppResolver::NormalizeLower(app.name);
+        if (!display.empty() && (tip == display || tip.find(display) != std::wstring::npos)) return true;
+        const std::wstring appTip = AppResolver::NormalizeLower(app.tooltip);
+        if (!appTip.empty() && (tip == appTip || tip.find(appTip) != std::wstring::npos)) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 IconBitmap TrayBridge::MakeMonochromeMenuIcon(const IconBitmap& src, bool pureWhite) {
@@ -649,4 +795,90 @@ bool TrayBridge::InvokeTrayIcon(const std::wstring& name) {
         if (TryInvokeInHwnd(uia.get(), topOverflow, name)) return true;
     }
     return false;
+}
+
+bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, int screenY) {
+    std::vector<HWND> toolbars;
+    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) CollectToolbarsDeep(tray, toolbars);
+    if (HWND overflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) {
+        CollectToolbarsDeep(overflow, toolbars);
+    }
+    if (HWND topOverflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
+        CollectToolbarsDeep(topOverflow, toolbars);
+    }
+    if (toolbars.empty()) return false;
+
+    std::vector<NativeTrayButton> buttons;
+    for (HWND tb : toolbars) CollectToolbarTrayButtons(tb, buttons);
+
+    const NativeTrayButton* match = nullptr;
+    for (const auto& button : buttons) {
+        if (NativeButtonMatchesApp(button, app)) {
+            match = &button;
+            break;
+        }
+    }
+    if (!match || !match->toolbar) return false;
+
+    HWND host = FindAncestorByClass(match->toolbar, L"NotifyIconOverflowWindow");
+    if (!host) host = FindAncestorByClass(match->toolbar, L"TopLevelWindowForOverflowXamlIsland");
+    // 主任务栏上的可见托盘图标在任务栏被隐藏时无法安全模拟点击，回退到自定义菜单。
+    if (!host) return false;
+
+    static std::atomic<bool> busy{false};
+    if (busy.exchange(true)) return true;
+
+    POINT iconCenter{(match->clientRect.left + match->clientRect.right) / 2,
+                     (match->clientRect.top + match->clientRect.bottom) / 2};
+    MapWindowPoints(match->toolbar, nullptr, &iconCenter, 1);
+
+    try {
+        std::thread([host, iconCenter, screenX, screenY]() {
+            RECT originalRect{};
+            GetWindowRect(host, &originalRect);
+            const LONG_PTR originalEx = GetWindowLongPtrW(host, GWL_EXSTYLE);
+            const bool wasVisible = IsWindowVisible(host) != FALSE;
+            const bool wasLayered = (originalEx & WS_EX_LAYERED) != 0;
+            COLORREF originalKey = 0;
+            BYTE originalAlpha = 255;
+            DWORD originalFlags = 0;
+            if (wasLayered) {
+                GetLayeredWindowAttributes(host, &originalKey, &originalAlpha, &originalFlags);
+            }
+
+            // 让系统溢出窗口完全透明但仍可命中，再把它移动到目标图标正对光标的位置。
+            // 随后发送一次真实右键，由 Explorer 走原生托盘交互链路通知应用自己弹菜单。
+            SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx | WS_EX_LAYERED);
+            SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
+            ShowWindow(host, SW_SHOWNOACTIVATE);
+            const int dx = screenX - iconCenter.x;
+            const int dy = screenY - iconCenter.y;
+            SetWindowPos(host, HWND_TOPMOST, originalRect.left + dx, originalRect.top + dy, 0, 0,
+                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            Sleep(220);
+
+            SetCursorPos(screenX, screenY);
+            INPUT inputs[2]{};
+            inputs[0].type = INPUT_MOUSE;
+            inputs[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+            inputs[1].type = INPUT_MOUSE;
+            inputs[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+            SendInput(2, inputs, sizeof(INPUT));
+            Sleep(450);
+
+            ShowWindow(host, SW_HIDE);
+            SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
+            if (wasLayered) {
+                SetLayeredWindowAttributes(host, originalKey, originalAlpha, originalFlags);
+            }
+            SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         originalRect.left, originalRect.top, 0, 0,
+                         SWP_NOSIZE | SWP_NOACTIVATE | (wasVisible ? SWP_SHOWWINDOW : 0));
+            busy.store(false);
+        }).detach();
+    } catch (...) {
+        busy.store(false);
+        return false;
+    }
+    return true;
 }

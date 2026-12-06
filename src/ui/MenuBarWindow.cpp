@@ -805,7 +805,13 @@ void MenuBarWindow::HandleItemClick(const BarHitItem& item, bool rightClick) {
         case BarItemId::BgApp:
             if (item.bgIndex >= 0 && static_cast<size_t>(item.bgIndex) < m_bgApps.size()) {
                 const auto bgCopy = m_bgApps[item.bgIndex];
-                if (rightClick && m_contextMenu) {
+                if (rightClick) {
+                    const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                    // 默认弹出托盘应用自己的原生右键菜单；Shift+右键保留 MacDock 管理菜单。
+                    if (!shiftHeld && TrayBridge::ShowNativeTrayMenu(bgCopy, anchorX, anchorY)) {
+                        break;
+                    }
+                    if (!m_contextMenu) break;
                     const bool pinned = IsTrayAppPinned(bgCopy.pinKey);
                     std::vector<ContextMenuItem> menu = {
                         {4, pinned ? L"取消固定到菜单栏（收缩时隐藏）" : L"固定到顶部菜单栏（收缩时常驻）", true,

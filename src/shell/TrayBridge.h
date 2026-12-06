@@ -38,6 +38,11 @@ bool ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app);
 // 触发指定托盘项（优先调用 UIA InvokePattern，失败则安全跳过）。
 bool InvokeTrayIcon(const std::wstring& name);
 
+// 在指定屏幕坐标弹出该后台应用自己的原生托盘右键菜单。
+// 通过系统托盘 Toolbar 的 TRAYDATA 找到图标隐藏窗口，并发送 WM_RBUTTONUP 回调。
+// 返回 false 表示未找到对应托盘图标，调用方可回退到自定义菜单。
+bool ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, int screenY);
+
 // 将彩色应用图标转换为 macOS 顶部菜单栏单色剪影/线框镂空图标（纯函数，便于测试）。
 IconBitmap MakeMonochromeMenuIcon(const IconBitmap& src, bool pureWhite);
 

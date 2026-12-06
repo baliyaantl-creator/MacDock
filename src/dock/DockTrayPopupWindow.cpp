@@ -547,6 +547,26 @@ LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
             }
             return 0;
         }
+
+        case WM_RBUTTONUP: {
+            const float padDip = m_glass.ShadowPadPx() / m_dpiScale;
+            const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
+            const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
+            if (m_rcListViewport.Contains(lx, ly)) {
+                for (const auto& hit : m_trayHits) {
+                    if (!hit.cardRc.Contains(lx, ly) || hit.appIndex >= m_bgApps.size()) continue;
+                    const BackgroundTrayApp chosen = m_bgApps[hit.appIndex];
+                    POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+                    ClientToScreen(hwnd, &pt);
+                    // 右键透传给托盘应用本身，恢复 Windows 原生托盘右键菜单。
+                    if (TrayBridge::ShowNativeTrayMenu(chosen, pt.x, pt.y)) {
+                        Hide();
+                    }
+                    return 0;
+                }
+            }
+            return 0;
+        }
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
