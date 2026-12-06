@@ -1587,6 +1587,7 @@ void DockWindow::CheckOcclusion() {
             m_revealActive = false;
             Wake();
         }
+        m_menuBar.SetFullscreenHidden(false);
         return;
     }
 
@@ -1614,6 +1615,8 @@ void DockWindow::CheckOcclusion() {
 
     const OcclusionState st = FullscreenDetector::Detect(m_monitor, dockRect);
     m_taskbar.SetFullscreenPaused(st.fullscreen);
+    // 顶部毛玻璃菜单栏与 Dock 共享同一套全屏检测：全屏游戏/视频时自动移出屏幕
+    m_menuBar.SetFullscreenHidden(m_config.hideOnFullscreen && st.fullscreen);
 
     const bool wantHide = m_postLaunchHide ||
                           (m_config.hideOnFullscreen && st.fullscreen) ||

@@ -965,8 +965,12 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
             return 0;
 
         case WM_WINDOWPOSCHANGING: {
+            // 仅在实际要求调整 Z 序时保持置底；拖动移动使用 SWP_NOZORDER，
+            // 避免每一帧都把窗口重新压到最底层触发 DWM 重合成导致背景闪烁。
             auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
-            if (wp && !w.editingNote) wp->hwndInsertAfter = HWND_BOTTOM;
+            if (wp && !w.editingNote && (wp->flags & SWP_NOZORDER) == 0) {
+                wp->hwndInsertAfter = HWND_BOTTOM;
+            }
             return 0;
         }
 
@@ -1224,10 +1228,12 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
                 if (!w.dragging && (dx * dx + dy * dy >= 36)) {
                     w.dragging = true;
                     if (w.editingNote) EndEditNote(w);
+                    // 拖动期间暂停 HostBackdrop 实时重采样，彻底消除背景闪烁
+                    w.glass.SuspendBackdrop(true);
                 }
                 if (w.dragging) {
-                    SetWindowPos(w.hwnd, HWND_BOTTOM, pt.x - w.dragOffset.x, pt.y - w.dragOffset.y, 0, 0,
-                                 SWP_NOSIZE | SWP_NOACTIVATE);
+                    SetWindowPos(w.hwnd, nullptr, pt.x - w.dragOffset.x, pt.y - w.dragOffset.y, 0, 0,
+                                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
                 }
             }
             return 0;
@@ -1248,6 +1254,15 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
                 return 0;
             }
             break;
+
+        case WM_CAPTURECHANGED:
+            // 拖动中丢失鼠标捕获（Alt+Tab、系统弹窗等）时复位状态并恢复毛玻璃
+            if (w.mouseDown || w.dragging) {
+                w.mouseDown = false;
+                w.dragging = false;
+                w.glass.SuspendBackdrop(false);
+            }
+            return 0;
 
         case WM_LBUTTONUP:
             if (w.cfg.type == L"launchpad" && w.launchPressed >= 0) {
@@ -1275,6 +1290,7 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
                 w.mouseDown = false;
                 w.dragging = false;
                 if (GetCapture() == w.hwnd) ReleaseCapture();
+                w.glass.SuspendBackdrop(false);
 
                 if (wasDragging) {
                     RECT wr{};

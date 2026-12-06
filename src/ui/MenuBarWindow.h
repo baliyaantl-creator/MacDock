@@ -56,6 +56,8 @@ public:
     void ApplyTheme(const Theme& theme);
     void SetActiveAppName(const std::wstring& appName);
     void RefreshStatus();
+    // 与 Dock 共享 FullscreenDetector：全屏游戏/视频时把菜单栏整体移出屏幕顶部，退出后滑回。
+    void SetFullscreenHidden(bool hidden);
     void Shutdown();
 
     bool IsEnabled() const { return m_enabled; }
@@ -123,6 +125,7 @@ private:
 
     bool m_enabled = false;
     bool m_reserveTop = false;
+    bool m_fullscreenHidden = false;
     bool m_appBarRegistered = false;
     HMONITOR m_monitor = nullptr;
     float m_dpiScale = 1.0f;

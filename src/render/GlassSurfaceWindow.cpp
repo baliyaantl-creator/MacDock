@@ -148,6 +148,12 @@ void GlassSurfaceWindow::ApplyTheme(const Theme& theme, float tintAlphaOverride)
     if (!m_fullWindow && m_shadowPadPx > 0.5f) RedrawShadow();
 }
 
+void GlassSurfaceWindow::SuspendBackdrop(bool suspend) {
+    if (m_backdropSuspended == suspend) return;
+    m_backdropSuspended = suspend;
+    RebuildBackdropBrush();
+}
+
 void GlassSurfaceWindow::ReleaseSurfaces() {
     if (m_foreground) m_foreground.Brush(nullptr);
     if (m_shadow) m_shadow.Brush(nullptr);
@@ -158,7 +164,7 @@ void GlassSurfaceWindow::ReleaseSurfaces() {
 
 void GlassSurfaceWindow::RebuildBackdropBrush() {
     if (!m_host || !m_backdrop) return;
-    const bool glass = m_backdropSupported && m_theme.transparency && m_hostBackdrop;
+    const bool glass = m_backdropSupported && m_theme.transparency && m_hostBackdrop && !m_backdropSuspended;
     m_backdrop.IsVisible(glass);
     if (glass) {
         try {

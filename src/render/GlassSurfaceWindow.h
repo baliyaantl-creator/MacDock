@@ -20,6 +20,9 @@ public:
                              float blurSigmaDip = 28.0f, float darkAlpha = 0.50f);
 
     void ApplyTheme(const Theme& theme, float tintAlphaOverride = -1.0f);
+    // 窗口拖动期间临时关闭实时背景采样，避免 HostBackdrop 跟随移动重采样造成背景闪烁；
+    // 拖动结束后恢复毛玻璃。拖动态使用高不透明度底色，视觉上更稳定。
+    void SuspendBackdrop(bool suspend);
     // 窗口隐藏时释放离屏 GPU/D2D 表面与模糊效果，保持长驻零额外显存与极低内存。
     void ReleaseSurfaces();
 
@@ -66,6 +69,7 @@ private:
     wuc::CompositionDrawingSurface m_fgSurface{nullptr};
 
     bool m_backdropSupported = false;
+    bool m_backdropSuspended = false;
     bool m_fullWindow = false;
     Theme m_theme{};
     float m_dpiScale = 1.0f;

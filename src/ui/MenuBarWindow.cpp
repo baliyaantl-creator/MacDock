@@ -120,9 +120,32 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
         UnregisterTopAppBar();
     }
 
+    // 重新配置（主题/DPI/分辨率变化）时若仍处于全屏隐藏状态，保持移出屏幕，避免闪现
+    if (m_fullscreenHidden) {
+        SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx - m_heightPx, m_widthPx, m_heightPx,
+                     SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if (m_reserveTop) UnregisterTopAppBar();
+    }
+
     m_bgRefreshCounter = 0;
     RefreshStatus();
     SetTimer(m_hwnd, kTimerClock, 2000, nullptr);
+}
+
+void MenuBarWindow::SetFullscreenHidden(bool hidden) {
+    if (!m_hwnd || !m_enabled || m_fullscreenHidden == hidden) return;
+    // 菜单/托盘抽屉正被使用时先不打断用户，下个 260ms 轮询周期会再次检测
+    if (hidden && m_contextMenu && m_contextMenu->IsVisible()) return;
+    m_fullscreenHidden = hidden;
+    if (hidden) {
+        if (m_reserveTop) UnregisterTopAppBar();
+        SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx - m_heightPx, m_widthPx, m_heightPx,
+                     SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    } else {
+        SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx, m_widthPx, m_heightPx,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+        if (m_reserveTop) RegisterTopAppBar();
+    }
 }
 
 void MenuBarWindow::SyncTrayPreferences(bool trayCollapsed, const std::vector<std::wstring>& pinnedTrayApps) {
