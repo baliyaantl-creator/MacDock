@@ -440,8 +440,11 @@ LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                     KillTimer(hwnd, kTimerDeactivateGuard);
                     return 0;
                 }
-                const bool leftDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
-                if (leftDown && !m_leftButtonWasDown) {
+                const SHORT keyState = GetAsyncKeyState(VK_LBUTTON);
+                const bool leftDown = (keyState & 0x8000) != 0;
+                // 低位表示“自上次查询后按下过”，可捕捉两次 100ms 采样之间的快速点击。
+                const bool leftPressed = (keyState & 0x0001) != 0;
+                if (leftPressed || (leftDown && !m_leftButtonWasDown)) {
                     POINT pt{};
                     RECT wr{};
                     if (GetCursorPos(&pt) && GetWindowRect(hwnd, &wr) && !PtInRect(&wr, pt)) {
