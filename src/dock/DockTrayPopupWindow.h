@@ -97,6 +97,11 @@ private:
     bool m_hoverRefresh = false;
     bool m_hoverCollapse = false;
 
+    // 右键弹出原生托盘菜单期间，避免因目标应用抢走激活而自动关闭抽屉；
+    // 用户左键点击抽屉外部（包括原生菜单项）后才关闭。
+    bool m_suppressDeactivateHide = false;
+    bool m_leftButtonWasDown = false;
+
     std::vector<BackgroundTrayApp> m_bgApps;
     std::vector<VisibleTrayHit> m_trayHits;
     std::vector<QuickTile> m_tiles;

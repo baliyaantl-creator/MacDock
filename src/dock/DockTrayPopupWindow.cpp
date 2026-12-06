@@ -22,6 +22,7 @@ constexpr float kListBottom = 248.0f;
 constexpr float kRowH = 34.0f;
 constexpr float kRowGap = 7.0f;
 constexpr UINT_PTR kTimerTrayAnim = 612;
+constexpr UINT_PTR kTimerDeactivateGuard = 613;
 
 void DrawPinVectorGlyph(ID2D1DeviceContext* ctx, float cx, float cy, float s, bool pinned,
                         ID2D1Brush* brush) {
@@ -151,6 +152,9 @@ void DockTrayPopupWindow::Toggle(int anchorScreenX, int anchorScreenY, bool drop
     m_hoverFooter = false;
     m_hoverRefresh = false;
     m_hoverCollapse = false;
+    m_suppressDeactivateHide = false;
+    m_leftButtonWasDown = false;
+    KillTimer(m_hwnd, kTimerDeactivateGuard);
 
     RefreshIcons();
 
@@ -221,7 +225,10 @@ void DockTrayPopupWindow::StepPopAnim() {
 void DockTrayPopupWindow::Hide() {
     if (!m_visible) return;
     m_visible = false;
+    m_suppressDeactivateHide = false;
+    m_leftButtonWasDown = false;
     KillTimer(m_hwnd, kTimerTrayAnim);
+    KillTimer(m_hwnd, kTimerDeactivateGuard);
     ShowWindow(m_hwnd, SW_HIDE);
     m_glass.ReleaseSurfaces();
 }
@@ -422,11 +429,28 @@ LRESULT CALLBACK DockTrayPopupWindow::WndProc(HWND hwnd, UINT msg, WPARAM wParam
 LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ACTIVATE:
-            if (LOWORD(wParam) == WA_INACTIVE) Hide();
+            if (LOWORD(wParam) == WA_INACTIVE && !m_suppressDeactivateHide) Hide();
             return 0;
 
         case WM_TIMER:
-            if (wParam == kTimerTrayAnim) StepPopAnim();
+            if (wParam == kTimerTrayAnim) {
+                StepPopAnim();
+            } else if (wParam == kTimerDeactivateGuard) {
+                if (!m_suppressDeactivateHide) {
+                    KillTimer(hwnd, kTimerDeactivateGuard);
+                    return 0;
+                }
+                const bool leftDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+                if (leftDown && !m_leftButtonWasDown) {
+                    POINT pt{};
+                    RECT wr{};
+                    if (GetCursorPos(&pt) && GetWindowRect(hwnd, &wr) && !PtInRect(&wr, pt)) {
+                        Hide();
+                        return 0;
+                    }
+                }
+                m_leftButtonWasDown = leftDown;
+            }
             return 0;
 
         case WM_KEYDOWN:
@@ -556,11 +580,18 @@ LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                 for (const auto& hit : m_trayHits) {
                     if (!hit.cardRc.Contains(lx, ly) || hit.appIndex >= m_bgApps.size()) continue;
                     const BackgroundTrayApp chosen = m_bgApps[hit.appIndex];
+                    // 原生菜单会让目标应用/系统溢出窗口抢走激活，这里暂时忽略
+                    // WA_INACTIVE 自动关闭，等用户左键点击抽屉外部后再关闭。
+                    m_suppressDeactivateHide = true;
+                    m_leftButtonWasDown = false;
+                    SetTimer(hwnd, kTimerDeactivateGuard, 100, nullptr);
                     POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                     ClientToScreen(hwnd, &pt);
                     // 右键透传给托盘应用本身，恢复 Windows 原生托盘右键菜单。
-                    // 抽屉保持开启，直到用户左键点击卡片/其他位置后再关闭。
-                    TrayBridge::ShowNativeTrayMenu(chosen, pt.x, pt.y);
+                    if (!TrayBridge::ShowNativeTrayMenu(chosen, pt.x, pt.y)) {
+                        m_suppressDeactivateHide = false;
+                        KillTimer(hwnd, kTimerDeactivateGuard);
+                    }
                     return 0;
                 }
             }
