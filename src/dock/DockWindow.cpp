@@ -1344,6 +1344,7 @@ void DockWindow::SyncRunningApps() {
     // pinnedAppsMoveToRight 开启时，左侧固定应用运行后也在这里展示（左侧同步隐藏），
     // 从而保证同一个应用在 Dock 中只出现一次。
     auto isHiddenToTray = [&](const TrackedApp& app, bool pinned) {
+        if (!m_config.pinnedAppsMoveToRight) return false;
         if (pinned || trayPidsByName.empty()) return false;
         const std::wstring fileNameLower = AppResolver::NormalizeLower(
             std::filesystem::path(app.exePath).filename().wstring());
@@ -1362,15 +1363,24 @@ void DockWindow::SyncRunningApps() {
     std::vector<size_t> orderedUnpinned;
     if (m_config.showRunningUnpinned || m_config.pinnedAppsMoveToRight) {
         constexpr size_t kMaxRecent = 16;
-        for (size_t t = 0; t < tracked.size() && orderedUnpinned.size() < kMaxRecent; ++t) {
-            const bool pinned = claimed[t];
-            if (!m_config.pinnedAppsMoveToRight && pinned) continue;
-            // 关闭“显示未固定运行应用”时，仍必须为移入右侧的固定应用保留图标，
-            // 否则它们会从 Dock 中彻底消失（左侧已隐藏）。
-            if (!m_config.showRunningUnpinned && !pinned) continue;
-            if (isHiddenToTray(tracked[t], pinned)) continue;
-            activeUnpinned.emplace(tracked[t].key, &tracked[t]);
-            orderedUnpinned.push_back(t);
+        auto addTracked = [&](size_t t, bool pinned, bool enforceCap) {
+            if (enforceCap && orderedUnpinned.size() >= kMaxRecent) return;
+            if (isHiddenToTray(tracked[t], pinned)) return;
+            if (activeUnpinned.emplace(tracked[t].key, &tracked[t]).second) {
+                orderedUnpinned.push_back(t);
+            }
+        };
+
+        // 固定应用优先且不受上限截断，避免运行应用过多时固定项完全消失。
+        if (m_config.pinnedAppsMoveToRight) {
+            for (size_t t = 0; t < tracked.size(); ++t) {
+                if (claimed[t]) addTracked(t, true, false);
+            }
+        }
+        if (m_config.showRunningUnpinned) {
+            for (size_t t = 0; t < tracked.size() && orderedUnpinned.size() < kMaxRecent; ++t) {
+                if (!claimed[t]) addTracked(t, false, true);
+            }
         }
     }
 
