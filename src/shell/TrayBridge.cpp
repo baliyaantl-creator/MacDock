@@ -3,6 +3,7 @@
 #include <atomic>
 #include <commctrl.h>
 
+#include "core/Log.h"
 #include "core/MathUtil.h"
 #include "core/StringUtil.h"
 #include "shell/AppResolver.h"
@@ -825,12 +826,16 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
     // 主任务栏上的可见托盘图标在任务栏被隐藏时无法安全模拟点击，回退到自定义菜单。
     if (!host) return false;
 
-    static std::atomic<bool> busy{false};
-    if (busy.exchange(true)) return true;
+    static std::atomic<DWORD> busyUntil{0};
+    const DWORD now = GetTickCount();
+    if (now < busyUntil.load(std::memory_order_relaxed)) return true;
+    busyUntil.store(now + 1500, std::memory_order_relaxed);
 
     POINT iconCenter{(match->clientRect.left + match->clientRect.right) / 2,
                      (match->clientRect.top + match->clientRect.bottom) / 2};
     MapWindowPoints(match->toolbar, nullptr, &iconCenter, 1);
+    LOG(L"TrayBridge: native menu app=%s toolbar=%p host=%p icon=%d,%d target=%d,%d",
+        app.name.c_str(), match->toolbar, host, iconCenter.x, iconCenter.y, screenX, screenY);
 
     try {
         std::thread([host, iconCenter, screenX, screenY]() {
@@ -853,9 +858,16 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
             ShowWindow(host, SW_SHOWNOACTIVATE);
             const int dx = screenX - iconCenter.x;
             const int dy = screenY - iconCenter.y;
-            SetWindowPos(host, HWND_TOPMOST, originalRect.left + dx, originalRect.top + dy, 0, 0,
+            const int targetLeft = originalRect.left + dx;
+            const int targetTop = originalRect.top + dy;
+            const BOOL moved = SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, 0, 0,
+                                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            Sleep(320);
+            // 部分系统会在显示动画后重新摆放溢出窗口；点击前再校正一次位置。
+            SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, 0, 0,
                          SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            Sleep(220);
+            Sleep(60);
+            LOG(L"TrayBridge: native menu moved=%d visible=%d", moved, IsWindowVisible(host) ? 1 : 0);
 
             SetCursorPos(screenX, screenY);
             INPUT inputs[2]{};
@@ -863,8 +875,9 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
             inputs[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
             inputs[1].type = INPUT_MOUSE;
             inputs[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-            SendInput(2, inputs, sizeof(INPUT));
-            Sleep(450);
+            const UINT sent = SendInput(2, inputs, sizeof(INPUT));
+            LOG(L"TrayBridge: native menu SendInput=%u", sent);
+            Sleep(600);
 
             ShowWindow(host, SW_HIDE);
             SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
@@ -874,10 +887,8 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
             SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
                          originalRect.left, originalRect.top, 0, 0,
                          SWP_NOSIZE | SWP_NOACTIVATE | (wasVisible ? SWP_SHOWWINDOW : 0));
-            busy.store(false);
         }).detach();
     } catch (...) {
-        busy.store(false);
         return false;
     }
     return true;

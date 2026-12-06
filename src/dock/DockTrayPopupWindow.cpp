@@ -559,9 +559,8 @@ LRESULT DockTrayPopupWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                     POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
                     ClientToScreen(hwnd, &pt);
                     // 右键透传给托盘应用本身，恢复 Windows 原生托盘右键菜单。
-                    if (TrayBridge::ShowNativeTrayMenu(chosen, pt.x, pt.y)) {
-                        Hide();
-                    }
+                    // 抽屉保持开启，直到用户左键点击卡片/其他位置后再关闭。
+                    TrayBridge::ShowNativeTrayMenu(chosen, pt.x, pt.y);
                     return 0;
                 }
             }
