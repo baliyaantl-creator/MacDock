@@ -285,9 +285,10 @@ void TestMacAppIconsAndV31Features() {
     const std::wstring summary = SystemAudio::FormatBatteryTimeSummary(bat);
     CHECK(summary.find(L"预计充满") != std::wstring::npos);
 
-    // 测试 v3.1 扩充后的 8 款默认桌面小组件
+    // 测试扩充后的 9 款默认桌面小组件（新增桌面启动台）
     const auto defWidgets = DockConfig::DefaultWidgets();
-    CHECK(defWidgets.size() == 8);
+    CHECK(defWidgets.size() == 9);
+    CHECK(defWidgets.back().type == L"launchpad");
 }
 
 }  // namespace
