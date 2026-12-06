@@ -166,7 +166,10 @@ void RestoreWindowPreservingState(HWND hwnd) {
         wasMaximized ? L"MAXIMIZE" : L"RESTORE");
 
     if (wasMaximized) {
-        // 直接修改 WINDOWPLACEMENT 的 showCmd 强制最大化；有些应用会忽略单独一次
+        // 先用系统原生恢复命令（任务栏点击恢复走的就是这条路），
+        // 它对“最大化后最小化”的窗口会恢复到最大化状态。
+        PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+        // 再直接修改 WINDOWPLACEMENT 的 showCmd 强制最大化；有些应用会忽略单独一次
         // SW_SHOWMAXIMIZED，SetWindowPlacement 通常能覆盖其自身的窗口状态恢复逻辑。
         if (placementOk) {
             WINDOWPLACEMENT force = wp;
@@ -177,6 +180,8 @@ void RestoreWindowPreservingState(HWND hwnd) {
         ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
         ShowWindowAsync(hwnd, SW_MAXIMIZE);
     } else {
+        // 普通最小化也走原生恢复命令，然后兜底 SW_RESTORE。
+        PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
         ShowWindowAsync(hwnd, SW_RESTORE);
     }
 
@@ -293,6 +298,11 @@ HWND Launcher::ActivateOrToggleApp(const std::vector<HWND>& hwnds) {
 
     if (fgIndex < valid.size()) {
         if (valid.size() == 1) {
+            // 唯一窗口即使仍是前台，只要已经最小化，点击 Dock 必须恢复而不是再次最小化。
+            if (IsIconic(valid[0])) {
+                ActivateWindow(valid[0]);
+                return nullptr;
+            }
             ShowWindowAsync(valid[0], SW_MINIMIZE);
             return valid[0];
         }
