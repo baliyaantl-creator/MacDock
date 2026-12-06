@@ -3511,6 +3511,21 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                     }
                     Wake();
                 }
+                // 校正悬停状态：启动应用后新窗口可能在光标下方出现，导致 Dock
+                // 收不到 WM_MOUSELEAVE 而一直显示。这里定期用真实光标位置兜底，
+                // 保证智能隐藏在启动应用后依然生效。
+                POINT cursor{};
+                if (GetCursorPos(&cursor)) {
+                    const bool insideInput =
+                        cursor.x >= m_lastInputRectPx.left && cursor.x < m_lastInputRectPx.right &&
+                        cursor.y >= m_lastInputRectPx.top && cursor.y < m_lastInputRectPx.bottom;
+                    if (!insideInput && m_pointerInside) {
+                        m_pointerInside = false;
+                        m_revealPending = false;
+                        m_revealHoldSec = 0.0f;
+                        Wake();
+                    }
+                }
                 CheckOcclusion();
                 m_taskbar.EnforceHidden();
                 PollBackgroundFeeds();

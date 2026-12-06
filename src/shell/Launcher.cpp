@@ -148,6 +148,18 @@ std::wstring SearchUninstallRegistry(const std::wstring& appName, const std::wst
     return fuzzyMatchCmd;
 }
 
+// 恢复最小化窗口时保持其最大化状态。
+// SW_RESTORE 会把“先最大化、再最小化”的窗口还原成普通大小，
+// 这里读取 WINDOWPLACEMENT 的 WPF_RESTORETOMAXIMIZED 标志，需要时用 SW_SHOWMAXIMIZED。
+void RestoreWindowPreservingState(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd) || !IsIconic(hwnd)) return;
+    WINDOWPLACEMENT wp{};
+    wp.length = sizeof(wp);
+    const bool wasMaximized = GetWindowPlacement(hwnd, &wp) != FALSE &&
+                              (wp.flags & WPF_RESTORETOMAXIMIZED) != 0;
+    ShowWindowAsync(hwnd, wasMaximized ? SW_SHOWMAXIMIZED : SW_RESTORE);
+}
+
 }  // namespace
 
 bool Launcher::Launch(const std::wstring& target, const std::wstring& args) {
@@ -201,9 +213,7 @@ void Launcher::LaunchAsync(const std::wstring& target, const std::wstring& args)
 bool Launcher::ActivateWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return false;
 
-    if (IsIconic(hwnd)) {
-        ShowWindowAsync(hwnd, SW_RESTORE);
-    }
+    RestoreWindowPreservingState(hwnd);
     if (GetForegroundWindow() == hwnd) return true;
 
     if (SetForegroundWindow(hwnd) != FALSE && GetForegroundWindow() == hwnd) {
