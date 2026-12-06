@@ -61,7 +61,10 @@ struct DockConfig {
     std::wstring downloadsStackName;  // 自定义右侧堆栈显示名称（空则默认“下载”）
     std::vector<std::wstring> rightModules = {L"music", L"downloads", L"tray", L"power", L"trash"};
     std::unordered_map<std::wstring, std::wstring> moduleCustomIcons;  // 右侧模块自定义图标映射（id -> path）
-    bool showRunningUnpinned = true;  // 分割线右侧显示未固定运行中应用
+    bool showRunningUnpinned = true;  // 分割线右侧显示运行中应用
+    // 左侧固定的应用一旦运行（含最小化）就移动到分割线右侧显示，完全关闭后回到左侧。
+    // 开启后右侧不再为同一个应用创建重复图标，也不再生成独立的最小化窗口图标。
+    bool pinnedAppsMoveToRight = true;
     bool enableBounce = true;         // 点击启动弹性跳动动画
     bool enableTooltip = true;        // 悬停毛玻璃气泡提示
     bool enableWindowPreview = true;  // 悬停运行中应用弹出 DWM 实时缩略图预览

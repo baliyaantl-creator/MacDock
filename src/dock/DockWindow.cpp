@@ -121,6 +121,16 @@ std::wstring RightModuleIdForSlot(DockSlotKind k) {
     }
 }
 
+bool IsProcessAlive(DWORD pid) {
+    if (pid == 0) return false;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return false;
+    DWORD exitCode = 0;
+    const bool alive = GetExitCodeProcess(h, &exitCode) && exitCode == STILL_ACTIVE;
+    CloseHandle(h);
+    return alive;
+}
+
 bool WidgetsChanged(const std::vector<WidgetConfig>& a, const std::vector<WidgetConfig>& b) {
     if (a.size() != b.size()) return true;
     for (size_t i = 0; i < a.size(); ++i) {
@@ -589,7 +599,8 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
                                    (updated.dockPosition != m_config.dockPosition) ||
                                    (updated.useMacSystemIcons != m_config.useMacSystemIcons);
     const bool unpinnedChanged = (updated.showRunningUnpinned != m_config.showRunningUnpinned) ||
-                                 (updated.enableMinimizeAnim != m_config.enableMinimizeAnim);
+                                 (updated.enableMinimizeAnim != m_config.enableMinimizeAnim) ||
+                                 (updated.pinnedAppsMoveToRight != m_config.pinnedAppsMoveToRight);
     const bool taskbarChanged = (updated.taskbarMode != m_config.taskbarMode);
     const bool hideChanged = (updated.smartHide != m_config.smartHide) ||
                              (updated.hideOnFullscreen != m_config.hideOnFullscreen);
@@ -1261,7 +1272,17 @@ void DockWindow::SyncRunningApps() {
     }
 
     std::vector<bool> claimed(tracked.size(), false);
+    std::unordered_map<size_t, ItemEntry*> pinnedForTracked;
     bool changed = false;
+
+    // 右上角菜单栏当前真实存活的后台托盘应用（exe 文件名 -> PID）。
+    std::unordered_map<std::wstring, DWORD> trayPidsByName;
+    for (const auto& bg : m_menuBar.BackgroundApps()) {
+        if (bg.exePath.empty() || !IsProcessAlive(bg.pid)) continue;
+        const std::wstring name = AppResolver::NormalizeLower(
+            std::filesystem::path(bg.exePath).filename().wstring());
+        if (!name.empty()) trayPidsByName.emplace(name, bg.pid);
+    }
 
     auto matchPinned = [&](ItemEntry& item) {
         const bool wasRunning = item.running;
@@ -1272,6 +1293,7 @@ void DockWindow::SyncRunningApps() {
             const auto& app = tracked[t];
             if (AppResolver::Matches(item.identity, app.exePathLower, app.aumidLower)) {
                 claimed[t] = true;
+                pinnedForTracked[t] = &item;
                 item.windows.insert(item.windows.end(), app.windows.begin(), app.windows.end());
                 for (DWORD pid : app.pids) {
                     if (std::find(item.pids.begin(), item.pids.end(), pid) == item.pids.end()) {
@@ -1281,7 +1303,28 @@ void DockWindow::SyncRunningApps() {
             }
         }
 
+        const bool wasTrayResident = item.trayResident;
+        const DWORD wasTrayPid = item.trayPid;
         item.running = !item.windows.empty();
+        item.trayResident = false;
+        item.trayPid = 0;
+
+        // 固定应用已经完全隐藏到系统托盘（无任何可见/最小化窗口）时，
+        // 保持左侧图标隐藏，只在右上角菜单栏展示；Dock 右侧也不重复生成。
+        if (!item.running && m_config.pinnedAppsMoveToRight && !item.identity.exeNameLower.empty()) {
+            if (auto it = trayPidsByName.find(item.identity.exeNameLower); it != trayPidsByName.end()) {
+                item.trayResident = true;
+                item.trayPid = it->second;
+            }
+            // 后台列表刷新有间隔；上一轮已判定为托盘驻留且进程仍存活时保持隐藏，
+            // 避免菜单栏列表短暂为空导致左侧图标闪烁。
+            if (!item.trayResident && wasTrayResident && IsProcessAlive(wasTrayPid)) {
+                item.trayResident = true;
+                item.trayPid = wasTrayPid;
+            }
+            if (item.trayResident) item.running = true;
+        }
+
         if (!wasRunning && item.running) {
             if (item.bouncesRemaining > 1) item.bouncesRemaining = 1;
             changed = true;
@@ -1297,16 +1340,37 @@ void DockWindow::SyncRunningApps() {
         matchPinned(*m_draggedItem);
     }
 
-    // 右侧未固定运行应用区（Recent）
+    // 右侧运行应用区（Recent）。
+    // pinnedAppsMoveToRight 开启时，左侧固定应用运行后也在这里展示（左侧同步隐藏），
+    // 从而保证同一个应用在 Dock 中只出现一次。
+    auto isHiddenToTray = [&](const TrackedApp& app, bool pinned) {
+        if (pinned || trayPidsByName.empty()) return false;
+        const std::wstring fileNameLower = AppResolver::NormalizeLower(
+            std::filesystem::path(app.exePath).filename().wstring());
+        if (fileNameLower.empty() || trayPidsByName.find(fileNameLower) == trayPidsByName.end()) {
+            return false;
+        }
+        // 只要还有任意一个非最小化窗口，就说明应用仍在桌面使用，保留在 Dock；
+        // 全部窗口最小化（典型“关闭到托盘”）时只在右上角菜单栏展示。
+        for (const auto& w : app.windows) {
+            if (!w.minimized) return false;
+        }
+        return !app.windows.empty();
+    };
+
     std::unordered_map<std::wstring, const TrackedApp*> activeUnpinned;
-    std::vector<const TrackedApp*> orderedUnpinned;
-    if (m_config.showRunningUnpinned) {
-        constexpr size_t kMaxRecent = 6;
+    std::vector<size_t> orderedUnpinned;
+    if (m_config.showRunningUnpinned || m_config.pinnedAppsMoveToRight) {
+        constexpr size_t kMaxRecent = 16;
         for (size_t t = 0; t < tracked.size() && orderedUnpinned.size() < kMaxRecent; ++t) {
-            if (!claimed[t]) {
-                activeUnpinned.emplace(tracked[t].key, &tracked[t]);
-                orderedUnpinned.push_back(&tracked[t]);
-            }
+            const bool pinned = claimed[t];
+            if (!m_config.pinnedAppsMoveToRight && pinned) continue;
+            // 关闭“显示未固定运行应用”时，仍必须为移入右侧的固定应用保留图标，
+            // 否则它们会从 Dock 中彻底消失（左侧已隐藏）。
+            if (!m_config.showRunningUnpinned && !pinned) continue;
+            if (isHiddenToTray(tracked[t], pinned)) continue;
+            activeUnpinned.emplace(tracked[t].key, &tracked[t]);
+            orderedUnpinned.push_back(t);
         }
     }
 
@@ -1332,23 +1396,39 @@ void DockWindow::SyncRunningApps() {
     const int extractPx = mathx::Clamp(
         static_cast<int>(std::ceil(m_config.iconSize * m_config.magnification * m_dpiScale)), 128, 256);
 
-    for (const TrackedApp* app : orderedUnpinned) {
+    for (size_t trackedIndex : orderedUnpinned) {
+        const TrackedApp* app = &tracked[trackedIndex];
         if (existingKeys.count(app->key) > 0) continue;
 
+        const ItemEntry* pinnedItem = nullptr;
+        if (auto it = pinnedForTracked.find(trackedIndex); it != pinnedForTracked.end()) {
+            pinnedItem = it->second;
+        }
+
+        // 固定应用运行时沿用左侧的配置与图标，保证移入右侧后外观完全一致。
         DockItemConfig cfg;
-        cfg.name = app->displayName;
-        cfg.target = !app->aumid.empty() ? (L"shell:AppsFolder\\" + app->aumid) : app->exePath;
+        if (pinnedItem) {
+            cfg = pinnedItem->config;
+        } else {
+            cfg.name = app->displayName;
+            cfg.target = !app->aumid.empty() ? (L"shell:AppsFolder\\" + app->aumid) : app->exePath;
+        }
 
         IconBitmap bmp;
-        if (m_config.useMacSystemIcons) {
-            bmp = MacAppIcons::TryRenderForTarget(cfg.target, cfg.name, extractPx);
-        }
-        if (bmp.Empty()) {
-            bmp = IconExtractor::ExtractForWindow(app->PrimaryHwnd(), app->exePath, app->aumid, extractPx);
+        if (pinnedItem) {
+            bmp = pinnedItem->bitmap;
+        } else {
+            if (m_config.useMacSystemIcons) {
+                bmp = MacAppIcons::TryRenderForTarget(cfg.target, cfg.name, extractPx);
+            }
+            if (bmp.Empty()) {
+                bmp = IconExtractor::ExtractForWindow(app->PrimaryHwnd(), app->exePath, app->aumid, extractPx);
+            }
         }
         auto entry = CreateIconEntry(DockSlotKind::Recent, cfg, std::move(bmp));
         entry->recentKey = app->key;
-        entry->identity = AppResolver::ResolveConfigTarget(cfg.target, cfg.name);
+        entry->identity = pinnedItem ? pinnedItem->identity
+                                     : AppResolver::ResolveConfigTarget(cfg.target, cfg.name);
         entry->windows = app->windows;
         entry->pids = app->pids;
         entry->running = true;
@@ -1367,10 +1447,12 @@ void DockWindow::SyncRunningApps() {
         changed = true;
     }
 
-    // 右侧最小化窗口管理区
+    // 右侧最小化窗口管理区。
+    // pinnedAppsMoveToRight 开启后，最小化状态由应用自身的 Recent 图标表示，
+    // 不再额外生成“已最小化”图标，避免同一个应用在右侧重复出现。
     std::unordered_map<HWND, std::pair<const TrackedApp*, const TrackedWindow*>> activeMinimized;
     std::vector<HWND> orderedMinimized;
-    if (m_config.enableMinimizeAnim && !m_config.stageManagerEnabled) {
+    if (m_config.enableMinimizeAnim && !m_config.stageManagerEnabled && !m_config.pinnedAppsMoveToRight) {
         for (const auto& app : tracked) {
             for (const auto& w : app.windows) {
                 if (w.minimized && w.hwnd && IsWindow(w.hwnd)) {
@@ -1480,6 +1562,9 @@ void DockWindow::PollBackgroundFeeds() {
     if (m_bgPollTick % 6 == 0) {
         m_notificationFeed.RequestRefresh();
         m_menuBar.RefreshStatus();
+        // 托盘应用可能没有任何窗口事件（例如彻底隐藏到托盘后退出），
+        // 定期同步一次，确保左侧固定图标能及时恢复/隐藏。
+        if (m_config.pinnedAppsMoveToRight) SyncRunningApps();
     }
     DispatchPendingNotifications();
 }
@@ -1744,6 +1829,10 @@ int DockWindow::FindTrayIndex() const {
         if (m_items[i]->kind == DockSlotKind::Tray) return static_cast<int>(i);
     }
     return -1;
+}
+
+bool DockWindow::IsHiddenForRunning(const ItemEntry& item) const {
+    return m_config.pinnedAppsMoveToRight && item.kind == DockSlotKind::Pinned && item.running;
 }
 
 void DockWindow::BeginDragFrom(size_t index, float dipX, float dipY) {
@@ -2272,6 +2361,9 @@ void DockWindow::PinRecentItem(size_t index) {
     m_items.insert(m_items.begin() + static_cast<ptrdiff_t>(insertPos), std::move(item));
     SyncPinnedToConfig();
     EnsureSeparator();
+    // 若该应用仍在运行，pinnedAppsMoveToRight 模式下需要立即在右侧生成运行中图标，
+    // 否则刚固定的应用会在下一次窗口事件前从 Dock 中消失。
+    SyncRunningApps();
     m_settings.SyncConfig(m_config);
     Wake();
 }
@@ -2565,6 +2657,23 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
     const std::vector<DWORD> pidCopy = item.pids;
     const std::wstring recentKeyCopy = item.recentKey;
 
+    // pinnedAppsMoveToRight 下，运行中的固定应用会以 Recent 形式显示在右侧。
+    // 右键菜单需要识别它已经固定，避免重复创建固定项。
+    int pinnedIndexForRecent = -1;
+    if (kindCopy == DockSlotKind::Recent) {
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            if (m_items[i]->kind == DockSlotKind::Pinned &&
+                m_items[i]->config.target == cfgCopy.target) {
+                pinnedIndexForRecent = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    const wchar_t* pinToggleLabel =
+        (kindCopy == DockSlotKind::Pinned) ? L"从 Dock 中移除"
+        : (pinnedIndexForRecent >= 0)      ? L"从 Dock 中移除（取消固定）"
+                                           : L"在 Dock 中保留";
+
     if (!winCopy.empty()) {
         const size_t maxWins = std::min<size_t>(winCopy.size(), 6);
         for (size_t i = 0; i < maxWins; ++i) {
@@ -2576,9 +2685,7 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
 
     menu.push_back({kMenuCmdOpen, winCopy.empty() ? L"打开" : L"新建窗口 / 打开", true, false, false, false});
     menu.push_back({kMenuCmdOpenLocation, L"打开文件所在位置", true, false, false, false});
-    menu.push_back({kMenuCmdPinToggle,
-                    kindCopy == DockSlotKind::Pinned ? L"从 Dock 中移除" : L"在 Dock 中保留", true, false,
-                    false, false});
+    menu.push_back({kMenuCmdPinToggle, pinToggleLabel, true, false, false, false});
 
     if (kindCopy == DockSlotKind::Pinned) {
         menu.push_back({kMenuCmdChooseIcon, L"更改自定义图标…", true, false, false, false});
@@ -2597,7 +2704,7 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
 
     m_contextMenu.Show(
         anchorScreenX, anchorScreenY, menu, m_theme, m_dpiScale,
-        [this, cfgCopy, kindCopy, winCopy, pidCopy, recentKeyCopy](int id) {
+        [this, cfgCopy, kindCopy, winCopy, pidCopy, recentKeyCopy, pinnedIndexForRecent](int id) {
             if (id >= kMenuCmdWindowBase &&
                 id < kMenuCmdWindowBase + static_cast<int>(winCopy.size())) {
                 Launcher::ActivateWindow(winCopy[id - kMenuCmdWindowBase].hwnd);
@@ -2616,6 +2723,11 @@ void DockWindow::ShowItemContextMenu(size_t index, int anchorScreenX, int anchor
                             break;
                         }
                     }
+                } else if (pinnedIndexForRecent >= 0 &&
+                           static_cast<size_t>(pinnedIndexForRecent) < m_items.size() &&
+                           m_items[pinnedIndexForRecent]->kind == DockSlotKind::Pinned) {
+                    // 运行中的固定应用当前以 Recent 形式展示，右键取消固定。
+                    UnpinItem(static_cast<size_t>(pinnedIndexForRecent), true);
                 } else {
                     for (size_t i = 0; i < m_items.size(); ++i) {
                         if (m_items[i]->kind == DockSlotKind::Recent &&
@@ -3050,10 +3162,11 @@ bool DockWindow::Step(float dt) {
             (m_dragPhase != DragPhase::Active && static_cast<int>(i) == m_pressedIndex) ? 0.68f : 1.0f;
         animating |= item.pressDim.Step(dt, pressParams, 0.002f);
 
-        item.appearance.target = 1.0f;
+        const bool hiddenForRunning = IsHiddenForRunning(item);
+        item.appearance.target = hiddenForRunning ? 0.0f : 1.0f;
         animating |= item.appearance.Step(dt, shiftParams, 0.001f);
 
-        item.indicatorOpacity.target = item.running ? 1.0f : 0.0f;
+        item.indicatorOpacity.target = (item.running && !hiddenForRunning) ? 1.0f : 0.0f;
         animating |= item.indicatorOpacity.Step(dt, fadeParams, 0.003f);
 
         BounceSample bounce{};
@@ -3188,7 +3301,10 @@ void DockWindow::ApplyLayout(const DockLayoutResult& layout) {
             item.visual.Opacity(1.0f);
         } else {
             item.visual.Opacity(item.pressDim.value);
-            const bool showInd = !indHidden && (item.indicatorOpacity.value > 0.01f);
+            const bool hiddenForRunning = IsHiddenForRunning(item);
+            // 运行中的固定应用在 appearance 收缩到 0 后彻底隐藏，避免残留在 1px 槽位上。
+            item.visual.IsVisible(!hiddenForRunning || item.appearance.value > 0.01f);
+            const bool showInd = !indHidden && !hiddenForRunning && (item.indicatorOpacity.value > 0.01f);
             item.indicatorVisual.IsVisible(showInd);
             if (showInd) {
                 item.indicatorVisual.Opacity(mathx::Clamp(item.indicatorOpacity.value, 0.0f, 1.0f));

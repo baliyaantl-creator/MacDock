@@ -61,6 +61,7 @@ public:
     bool IsEnabled() const { return m_enabled; }
     bool HasRealUserAvatar() const { return !m_userProfile.avatarBitmap.Empty(); }
     size_t BackgroundAppCount() const { return m_bgApps.size(); }
+    const std::vector<BackgroundTrayApp>& BackgroundApps() const { return m_bgApps; }
     const std::wstring& UserDisplayName() const { return m_userProfile.displayName; }
     HWND Hwnd() const { return m_hwnd; }
     int HeightPx() const { return m_heightPx; }

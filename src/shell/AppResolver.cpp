@@ -148,6 +148,31 @@ bool AppResolver::Matches(const ResolvedAppIdentity& pinned, const std::wstring&
             return true;
         }
     }
+    // 某些 MSIX/商店应用进程无法通过 GetApplicationUserModelId 取到 AUMID，
+    // 但可执行文件位于 ...\WindowsApps\<PackageFamilyName>_...\ 下。
+    // 用该包族名与固定项的 AUMID 前缀比较，避免运行后左侧/右侧重复出现。
+    if (!pinned.aumidLower.empty() && !winExeLower.empty()) {
+        static const std::wstring kWinAppsMarker = L"\\windowsapps\\";
+        static const std::wstring kSysAppsMarker = L"\\systemapps\\";
+        size_t marker = winExeLower.find(kWinAppsMarker);
+        if (marker == std::wstring::npos) marker = winExeLower.find(kSysAppsMarker);
+        if (marker != std::wstring::npos) {
+            const bool sysApps = winExeLower.compare(marker, kSysAppsMarker.size(), kSysAppsMarker) == 0;
+            const size_t start = marker + (sysApps ? kSysAppsMarker.size() : kWinAppsMarker.size());
+            const size_t slash = winExeLower.find(L'\\', start);
+            const std::wstring folder = winExeLower.substr(start, slash - start);
+            // 目录名形如 PackageName_1.2.3.0_x64__PublisherId；
+            // PackageFamilyName = PackageName_PublisherId（第一段 + 最后一段）。
+            const size_t firstUnder = folder.find(L'_');
+            const size_t lastUnder = folder.rfind(L'_');
+            if (firstUnder != std::wstring::npos && lastUnder != std::wstring::npos &&
+                lastUnder > firstUnder) {
+                const std::wstring family =
+                    folder.substr(0, firstUnder) + L"_" + folder.substr(lastUnder + 1);
+                if (pinned.aumidLower.rfind(family + L"!", 0) == 0) return true;
+            }
+        }
+    }
     if (!pinned.exePathLower.empty() && !winExeLower.empty()) {
         if (pinned.exePathLower == winExeLower) return true;
         // 同名系统/浏览器主进程兼容（如 notepad.exe 被 WindowsApps 重定向到 Store Notepad）

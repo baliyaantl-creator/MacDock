@@ -196,6 +196,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
         }
     }
     cfg.showRunningUnpinned = ReadBoolOr(root, L"showRunningUnpinned", cfg.showRunningUnpinned);
+    cfg.pinnedAppsMoveToRight = ReadBoolOr(root, L"pinnedAppsMoveToRight", cfg.pinnedAppsMoveToRight);
     cfg.enableBounce = ReadBoolOr(root, L"enableBounce", cfg.enableBounce);
     cfg.enableTooltip = ReadBoolOr(root, L"enableTooltip", cfg.enableTooltip);
     cfg.enableWindowPreview = ReadBoolOr(root, L"enableWindowPreview", cfg.enableWindowPreview);
@@ -379,6 +380,7 @@ bool DockConfig::Save() const {
         root.Insert(L"moduleCustomIcons", icoObj);
     }
     root.Insert(L"showRunningUnpinned", JsonValue::CreateBooleanValue(showRunningUnpinned));
+    root.Insert(L"pinnedAppsMoveToRight", JsonValue::CreateBooleanValue(pinnedAppsMoveToRight));
     root.Insert(L"enableBounce", JsonValue::CreateBooleanValue(enableBounce));
     root.Insert(L"enableTooltip", JsonValue::CreateBooleanValue(enableTooltip));
     root.Insert(L"enableWindowPreview", JsonValue::CreateBooleanValue(enableWindowPreview));

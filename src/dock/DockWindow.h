@@ -87,6 +87,8 @@ private:
         Spring indicatorOpacity{0.0f, 0.0f, 0.0f};
 
         bool running = false;
+        bool trayResident = false;  // 无窗口但驻留在系统托盘（只在右上角菜单栏展示）
+        DWORD trayPid = 0;          // 托盘驻留进程 PID（用于判断是否已彻底退出）
         int bouncesRemaining = 0;
         float bounceElapsed = -1.0f;
         float prevLayoutX = 0.0f;
@@ -152,6 +154,8 @@ private:
     int FindTrashIndex() const;
     int FindMusicIndex() const;
     int FindTrayIndex() const;
+    // 开启 pinnedAppsMoveToRight 时，运行中的固定应用在左侧隐藏（改由右侧展示）。
+    bool IsHiddenForRunning(const ItemEntry& item) const;
 
     // 外部 OLE 拖放（拖入固定 / 拖入回收站）
     void RegisterExternalDropTarget();
