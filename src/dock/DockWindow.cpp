@@ -2776,7 +2776,7 @@ void DockWindow::ShowGlobalContextMenu(int anchorScreenX, int anchorScreenY) {
     std::vector<ContextMenuItem> menu = {
         {kGlobalCmdSettings, L"偏好设置… (MacDock v3.2)", true, false, false, false},
         {kGlobalCmdAddDockItem, L"+ 添加应用或文件到 Dock…", true, false, false, false},
-        {kGlobalCmdWidgets, L"桌面小组件库 (8款)…", true, m_config.desktopWidgetsEnabled, false, false},
+        {kGlobalCmdWidgets, L"桌面小组件库 (9款)…", true, m_config.desktopWidgetsEnabled, false, false},
     };
     if (anyRightHidden) {
         menu.push_back({kGlobalCmdRestoreRightMods, L"恢复右侧已隐藏的功能模块", true, false, false, false});

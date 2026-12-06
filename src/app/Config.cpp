@@ -85,6 +85,7 @@ std::vector<WidgetConfig> DockConfig::DefaultWidgets() {
         {L"battery_1", L"battery", 300.0f, 364.0f, false},
         {L"music_1", L"music", 564.0f, 52.0f, false},
         {L"pomodoro_1", L"pomodoro", 564.0f, 216.0f, false},
+        {L"launchpad_1", L"launchpad", 36.0f, 600.0f, false},
     };
 }
 

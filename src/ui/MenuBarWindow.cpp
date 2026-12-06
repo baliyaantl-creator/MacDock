@@ -649,7 +649,7 @@ void MenuBarWindow::ShowLogoMenu(int screenX, int screenY) {
                             L"• 双形态灵动岛（胶囊 / 刘海屏 + 通知独占接管）与液态玻璃控制中心\n"
                             L"• 真实 3D 透视台前调度 + Genie「咻」一下神奇最小化吸入动画\n"
                             L"• 顶部菜单栏白色单色后台应用图标 + 电池内嵌百分比与预计充满时间\n"
-                            L"• Spotlight 聚焦搜索 (Alt+Q) + 零卡顿启动台 + 8 款可交互桌面小组件",
+                            L"• Spotlight 聚焦搜索 (Alt+Q) + 零卡顿启动台 + 9 款可交互桌面小组件",
                             L"关于 MacDock v3.1", MB_OK | MB_ICONINFORMATION);
                 break;
             case 2:

@@ -93,7 +93,7 @@ struct DockConfig {
     bool showNotificationBanners = true;    // MacDock 自有右上角液态玻璃通知横幅弹窗
     bool suppressNativeToast = true;        // 拦截并隐藏 Windows 原生右下角通知弹窗，统一由 MacDock 接管
 
-    // ---- 多桌面小组件系统（8 款 macOS 桌面组件）----
+    // ---- 多桌面小组件系统（9 款 macOS 桌面组件）----
     bool desktopWidgetsEnabled = false;     // 桌面小组件总开关
     std::wstring weatherCity;               // 天气小组件城市（空为自动定位）
     std::vector<WidgetConfig> widgets;      // 可自由添加/移除/拖拽的桌面小组件列表

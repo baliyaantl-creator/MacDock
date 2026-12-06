@@ -3,11 +3,15 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "app/Config.h"
 #include "app/Theme.h"
+#include "core/MathUtil.h"
 #include "render/GlassSurfaceWindow.h"
+#include "shell/IconExtractor.h"
 #include "shell/MediaSession.h"
 #include "shell/SystemAudio.h"
 #include "shell/WeatherService.h"
@@ -16,7 +20,7 @@ class CompositionHost;
 class ContextMenuWindow;
 class GraphicsDevice;
 
-// macOS 桌面级多小组件管理器（v3.1 扩充至 8 款可交互桌面组件）：
+// macOS 桌面级多小组件管理器（v3.1 扩充至 9 款可交互桌面组件）：
 // 1. clock    - 指针表盘 + 数字时间双显时钟
 // 2. weather  - 实时城市天气与温湿度
 // 3. calendar - 可翻月当月日历
@@ -48,6 +52,24 @@ public:
     void SyncQuickNote(const std::wstring& quickNote);
     size_t ActiveWidgetCount() const;
 
+    struct RectF {
+        float x = 0.0f;
+        float y = 0.0f;
+        float w = 0.0f;
+        float h = 0.0f;
+        bool Contains(float px, float py) const {
+            return px >= x && px <= x + w && py >= y && py <= y + h;
+        }
+    };
+
+    // 桌面启动台条目（桌面快捷方式 / 文件夹）
+    struct DesktopLaunchItem {
+        std::wstring path;
+        std::wstring name;
+        bool isFolder = false;
+        IconBitmap icon;
+    };
+
 private:
     struct WidgetInstance {
         DesktopWidgetsWindow* owner = nullptr;
@@ -59,6 +81,7 @@ private:
         winrt::com_ptr<IDWriteTextFormat> bodyFmt;
         winrt::com_ptr<IDWriteTextFormat> smallFmt;
         winrt::com_ptr<IDWriteTextFormat> centerFmt;
+        winrt::com_ptr<IDWriteTextFormat> labelFmt;
         float widthDip = 248.0f;
         float heightDip = 148.0f;
         bool mouseDown = false;
@@ -75,6 +98,22 @@ private:
         // 专注番茄钟状态
         bool pomoRunning = false;
         int pomoRemainSec = 25 * 60;
+
+        // 桌面启动台（桌面快捷方式与文件夹）状态
+        std::vector<DesktopLaunchItem> launchItems;
+        std::unordered_map<std::wstring, IconBitmap> launchIconCache;
+        std::vector<std::pair<RectF, size_t>> launchHitRects;
+        int launchScrollRow = 0;
+        int launchHover = -1;
+        int launchPressed = -1;
+        int launchRefreshTick = 0;
+        std::wstring launchSignature;
+        DWORD launchLastClickTick = 0;
+        int launchLastClickIndex = -1;
+        bool launchIconsLoading = false;
+        std::unordered_set<std::wstring> launchIconFailed;
+        RectF launchPrevRect{};
+        RectF launchNextRect{};
     };
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -85,6 +124,9 @@ private:
     void DestroyAllInstances();
     void CreateInstance(const WidgetConfig& cfg);
     void RedrawWidget(WidgetInstance& w);
+    bool RefreshLaunchpadItems(WidgetInstance& w);
+    void RequestLaunchpadIcons(WidgetInstance& w);
+    int HitTestLaunchpadItem(const WidgetInstance& w, float lx, float ly) const;
 
     HINSTANCE m_hInst = nullptr;
     CompositionHost* m_host = nullptr;

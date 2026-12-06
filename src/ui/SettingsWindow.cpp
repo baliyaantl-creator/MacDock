@@ -74,6 +74,7 @@ constexpr int kCtrlWidgetNote = 334;
 constexpr int kCtrlWidgetBattery = 335;
 constexpr int kCtrlWidgetMusic = 336;
 constexpr int kCtrlWidgetPomodoro = 337;
+constexpr int kCtrlWidgetLaunchpad = 338;
 constexpr int kCtrlIslandEnabled = 340;
 constexpr int kCtrlIslandNotifs = 341;
 constexpr int kCtrlSuppressNativeToast = 342;
@@ -146,7 +147,7 @@ void SettingsWindow::BuildLayout() {
         L"程序坞与美化",
         L"窗口与台前调度",
         L"灵动岛与通知",
-        L"桌面小组件 (8款)",
+        L"桌面小组件 (9款)",
         L"启动台与快捷键",
     };
     float ty = 56.0f;
@@ -322,8 +323,8 @@ void SettingsWindow::BuildLayout() {
         y += 24.0f;
         endCard(c2);
     } else if (m_activeTab == 3) {
-        // ---- Tab 3: 8 款 macOS 桌面小组件 ----
-        addSection(L"macOS 桌面小组件库（8 款实用组件 · 支持自由拖拽排版）");
+        // ---- Tab 3: 9 款 macOS 桌面小组件 ----
+        addSection(L"macOS 桌面小组件库（9 款实用组件 · 支持自由拖拽排版）");
         float c0 = beginCard();
         addToggle(kCtrlWidgetsEnabled, L"启用桌面毛玻璃小组件系统");
         addToggle(kCtrlWidgetClock, L"1. 时钟组件（仿真秒针表盘 + 数字时间日期）");
@@ -334,6 +335,7 @@ void SettingsWindow::BuildLayout() {
         addToggle(kCtrlWidgetBattery, L"6. 电池健康组件（电量圆环与预计充满所需时间）");
         addToggle(kCtrlWidgetMusic, L"7. 黑胶音乐歌词组件（专辑唱片、实时同步歌词与切歌）");
         addToggle(kCtrlWidgetPomodoro, L"8. 专注番茄钟组件（25:00 环形倒计时，点击开始/暂停/重置）");
+        addToggle(kCtrlWidgetLaunchpad, L"9. 桌面启动台组件（显示桌面快捷方式与文件夹，单击打开）");
         endCard(c0);
 
         addSection(L"天气组件城市定位");
@@ -538,8 +540,13 @@ void SettingsWindow::ToggleWidgetType(const std::wstring& type) {
         WidgetConfig nw;
         nw.id = type + L"_1";
         nw.type = type;
-        nw.x = 36.0f + static_cast<float>(m_config.widgets.size() % 3) * 268.0f;
-        nw.y = 56.0f + static_cast<float>(m_config.widgets.size() / 3) * 172.0f;
+        if (type == L"launchpad") {
+            nw.x = 36.0f;
+            nw.y = 600.0f;
+        } else {
+            nw.x = 36.0f + static_cast<float>(m_config.widgets.size() % 3) * 268.0f;
+            nw.y = 56.0f + static_cast<float>(m_config.widgets.size() / 3) * 172.0f;
+        }
         nw.enabled = true;
         m_config.widgets.push_back(std::move(nw));
         m_config.desktopWidgetsEnabled = true;
@@ -582,6 +589,7 @@ bool SettingsWindow::GetToggleValue(int id) const {
         case kCtrlWidgetBattery: return IsWidgetTypeActive(L"battery");
         case kCtrlWidgetMusic: return IsWidgetTypeActive(L"music");
         case kCtrlWidgetPomodoro: return IsWidgetTypeActive(L"pomodoro");
+        case kCtrlWidgetLaunchpad: return IsWidgetTypeActive(L"launchpad");
         case kCtrlGlobalHotkeys: return m_config.enableGlobalHotkeys;
         case kCtrlHotCorners: return m_config.enableHotCorners;
         case kCtrlAutoStart: return m_autoStart;
@@ -636,6 +644,7 @@ void SettingsWindow::ToggleItem(int id) {
         case kCtrlWidgetBattery: ToggleWidgetType(L"battery"); break;
         case kCtrlWidgetMusic: ToggleWidgetType(L"music"); break;
         case kCtrlWidgetPomodoro: ToggleWidgetType(L"pomodoro"); break;
+        case kCtrlWidgetLaunchpad: ToggleWidgetType(L"launchpad"); break;
         case kCtrlGlobalHotkeys: m_config.enableGlobalHotkeys = !m_config.enableGlobalHotkeys; break;
         case kCtrlHotCorners: m_config.enableHotCorners = !m_config.enableHotCorners; break;
         default: return;
