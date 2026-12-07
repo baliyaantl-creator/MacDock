@@ -389,6 +389,25 @@ HWND FindAncestorByClass(HWND hwnd, const wchar_t* className) {
     return nullptr;
 }
 
+// Windows 10 任务栏「显示隐藏的图标」^ 按钮：TrayNotifyWnd 下第一个 Button 子窗口。
+// 直接 ShowWindow 溢出窗口只会得到一个 0x0 的空窗口（Explorer 不会为其排版），
+// 必须通过点击 ^ 按钮让 Explorer 自己完成显示与图标布局。
+HWND FindOverflowToggleButton() {
+    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!tray) return nullptr;
+    HWND notify = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr);
+    if (!notify) return nullptr;
+    HWND child = nullptr;
+    while ((child = FindWindowExW(notify, child, L"Button", nullptr)) != nullptr) {
+        RECT rc{};
+        if (GetWindowRect(child, &rc)) {
+            const int w = rc.right - rc.left;
+            if (w > 0 && w <= 40) return child;
+        }
+    }
+    return nullptr;
+}
+
 void CollectToolbarsDeep(HWND parent, std::vector<HWND>& out) {
     if (!parent) return;
     HWND child = nullptr;
@@ -800,101 +819,160 @@ bool TrayBridge::InvokeTrayIcon(const std::wstring& name) {
 }
 
 bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, int screenY) {
-    std::vector<HWND> toolbars;
-    if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) CollectToolbarsDeep(tray, toolbars);
-    if (HWND overflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) {
-        CollectToolbarsDeep(overflow, toolbars);
-    }
-    if (HWND topOverflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
-        CollectToolbarsDeep(topOverflow, toolbars);
-    }
-    if (toolbars.empty()) return false;
-
-    std::vector<NativeTrayButton> buttons;
-    for (HWND tb : toolbars) CollectToolbarTrayButtons(tb, buttons);
-
-    const NativeTrayButton* match = nullptr;
-    for (const auto& button : buttons) {
-        if (NativeButtonMatchesApp(button, app)) {
-            match = &button;
-            break;
-        }
-    }
-    if (!match || !match->toolbar) return false;
-
-    HWND host = FindAncestorByClass(match->toolbar, L"NotifyIconOverflowWindow");
-    if (!host) host = FindAncestorByClass(match->toolbar, L"TopLevelWindowForOverflowXamlIsland");
-    // 主任务栏上的可见托盘图标在任务栏被隐藏时无法安全模拟点击，回退到自定义菜单。
-    if (!host) return false;
+    HWND overflowHost = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
+    HWND xamlHost = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+    if (!overflowHost && !xamlHost) return false;
 
     static std::atomic<DWORD> busyUntil{0};
     const DWORD now = GetTickCount();
     if (now < busyUntil.load(std::memory_order_relaxed)) return true;
-    busyUntil.store(now + 1500, std::memory_order_relaxed);
+    busyUntil.store(now + 2500, std::memory_order_relaxed);
 
-    const HWND matchToolbar = match->toolbar;
-    POINT iconCenter{(match->clientRect.left + match->clientRect.right) / 2,
-                     (match->clientRect.top + match->clientRect.bottom) / 2};
-    MapWindowPoints(match->toolbar, nullptr, &iconCenter, 1);
+    HWND host = overflowHost ? overflowHost : xamlHost;
+    const bool wasVisible = IsWindowVisible(host) != FALSE;
+    const LONG_PTR originalEx = GetWindowLongPtrW(host, GWL_EXSTYLE);
+    const bool wasLayered = (originalEx & WS_EX_LAYERED) != 0;
+    COLORREF originalKey = 0;
+    BYTE originalAlpha = 255;
+    DWORD originalFlags = 0;
+    if (wasLayered) {
+        GetLayeredWindowAttributes(host, &originalKey, &originalAlpha, &originalFlags);
+    }
+    RECT originalRect{};
+    GetWindowRect(host, &originalRect);
+
+    // 关键：Windows 10 的溢出面板在被 ^ 按钮打开前，既没有真实尺寸也没有图标布局。
+    // 直接 ShowWindow 只会得到一个 0x0 空窗口，右键自然落在空白处（只弹 Explorer 通用菜单）。
+    // 因此必须先模拟点击任务栏的 ^ 按钮，让 Explorer 自己完成显示与工具栏排版。
+    bool openedByUs = false;
+    HWND toggleButton = nullptr;
+    if (!wasVisible) {
+        toggleButton = FindOverflowToggleButton();
+        if (!toggleButton || !overflowHost) return false;
+        SendMessageW(toggleButton, BM_CLICK, 0, 0);
+        openedByUs = true;
+
+        // Explorer 只在面板真正显示后才创建/排版 ToolbarWindow32；
+        // 等工具栏就绪后立刻透明化。频繁 SetWindowPos 会打断 Explorer 的排版，因此这里只轮询。
+        for (int i = 0; i < 30; ++i) {
+            std::vector<HWND> tbs;
+            CollectToolbarsDeep(host, tbs);
+            if (!tbs.empty()) break;
+            Sleep(10);
+        }
+    }
+
+    // 工具栏就绪后再设为完全透明（仍可命中），避免在屏幕左上角闪现
+    SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx | WS_EX_LAYERED);
+    SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
+
+    // 在溢出面板里查找目标应用对应的托盘按钮（工具栏可能刚被 Explorer 创建）。
+    auto findMatchButton = [&](NativeTrayButton& outButton, HWND& outHost) -> bool {
+        std::vector<HWND> toolbars;
+        if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) CollectToolbarsDeep(tray, toolbars);
+        if (HWND ov = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) CollectToolbarsDeep(ov, toolbars);
+        if (HWND xov = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
+            CollectToolbarsDeep(xov, toolbars);
+        }
+        std::vector<NativeTrayButton> buttons;
+        for (HWND tb : toolbars) CollectToolbarTrayButtons(tb, buttons);
+        for (const auto& button : buttons) {
+            if (!NativeButtonMatchesApp(button, app)) continue;
+            HWND owner = FindAncestorByClass(button.toolbar, L"NotifyIconOverflowWindow");
+            if (!owner) owner = FindAncestorByClass(button.toolbar, L"TopLevelWindowForOverflowXamlIsland");
+            // 主任务栏上的可见托盘图标在任务栏被隐藏时无法安全模拟点击，回退到自定义菜单。
+            if (!owner) continue;
+            outButton = button;
+            outHost = owner;
+            return true;
+        }
+        return false;
+    };
+
+    NativeTrayButton matchButton;
+    HWND matchHost = nullptr;
+    for (int attempt = 0; attempt < 12; ++attempt) {
+        if (findMatchButton(matchButton, matchHost)) break;
+        if (!openedByUs) break;
+        Sleep(25);
+    }
+
+    if (!matchHost || !matchButton.toolbar) {
+        if (openedByUs && IsWindow(toggleButton)) {
+            SendMessageW(toggleButton, BM_CLICK, 0, 0);
+        }
+        SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
+        if (wasLayered) {
+            SetLayeredWindowAttributes(host, originalKey, originalAlpha, originalFlags);
+        }
+        SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     originalRect.left, originalRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        return false;
+    }
+    host = matchHost;
+
+    const HWND matchToolbar = matchButton.toolbar;
+    POINT iconCenter{(matchButton.clientRect.left + matchButton.clientRect.right) / 2,
+                     (matchButton.clientRect.top + matchButton.clientRect.bottom) / 2};
+    MapWindowPoints(matchToolbar, nullptr, &iconCenter, 1);
     BackgroundTrayApp appRef;
     appRef.name = app.name;
     appRef.pinKey = app.pinKey;
     appRef.tooltip = app.tooltip;
     appRef.exePath = app.exePath;
     appRef.pid = app.pid;
-    LOG(L"TrayBridge: native menu app=%s toolbar=%p host=%p icon=%d,%d target=%d,%d",
-        app.name.c_str(), matchToolbar, host, iconCenter.x, iconCenter.y, screenX, screenY);
+    LOG(L"TrayBridge: native menu app=%s toolbar=%p host=%p opened=%d icon=%d,%d target=%d,%d",
+        app.name.c_str(), matchToolbar, host, openedByUs ? 1 : 0, iconCenter.x, iconCenter.y, screenX,
+        screenY);
 
     try {
-        std::thread([host, matchToolbar, appRef, iconCenter, screenX, screenY]() {
-            RECT originalRect{};
-            GetWindowRect(host, &originalRect);
-            const LONG_PTR originalEx = GetWindowLongPtrW(host, GWL_EXSTYLE);
-            const bool wasVisible = IsWindowVisible(host) != FALSE;
-            const bool wasLayered = (originalEx & WS_EX_LAYERED) != 0;
-            COLORREF originalKey = 0;
-            BYTE originalAlpha = 255;
-            DWORD originalFlags = 0;
-            if (wasLayered) {
-                GetLayeredWindowAttributes(host, &originalKey, &originalAlpha, &originalFlags);
-            }
-
-            // 显示溢出窗口后 Explorer 会重新排布图标，之前缓存的图标位置可能失效。
-            // 必须在移动后重新读取 TB_GETITEMRECT，算出图标当前真实屏幕矩形。
+        std::thread([host, appRef, iconCenter, screenX, screenY, originalEx, originalRect, wasVisible,
+                     wasLayered, originalKey, originalAlpha, originalFlags, openedByUs,
+                     toggleButton]() {
+            // 移动后重新读取 TB_GETITEMRECT，算出目标图标当前真实屏幕矩形。
             auto queryIconScreenRect = [&](RECT& out) -> bool {
                 std::vector<HWND> toolbars;
-                if (HWND overflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) {
-                    CollectToolbarsDeep(overflow, toolbars);
-                }
-                if (HWND topOverflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
-                    CollectToolbarsDeep(topOverflow, toolbars);
+                if (HWND ov = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) CollectToolbarsDeep(ov, toolbars);
+                if (HWND xov = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
+                    CollectToolbarsDeep(xov, toolbars);
                 }
                 std::vector<NativeTrayButton> buttons;
-                for (HWND tb : toolbars) {
-                    if (tb != matchToolbar) continue;
-                    CollectToolbarTrayButtons(tb, buttons);
-                }
+                for (HWND tb : toolbars) CollectToolbarTrayButtons(tb, buttons);
                 for (const auto& button : buttons) {
                     if (!NativeButtonMatchesApp(button, appRef)) continue;
                     POINT tl{button.clientRect.left, button.clientRect.top};
                     POINT br{button.clientRect.right, button.clientRect.bottom};
-                    MapWindowPoints(matchToolbar, nullptr, &tl, 1);
-                    MapWindowPoints(matchToolbar, nullptr, &br, 1);
+                    MapWindowPoints(button.toolbar, nullptr, &tl, 1);
+                    MapWindowPoints(button.toolbar, nullptr, &br, 1);
                     out = RECT{tl.x, tl.y, br.x, br.y};
                     return true;
                 }
                 return false;
             };
 
-            // 让系统溢出窗口完全透明但仍可命中，再把它移动到目标图标正对光标的位置。
-            // 随后发送一次真实右键，由 Explorer 走原生托盘交互链路通知应用自己弹菜单。
             SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx | WS_EX_LAYERED);
             SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
-            ShowWindow(host, SW_SHOWNOACTIVATE);
-            int targetLeft = originalRect.left + (screenX - iconCenter.x);
-            int targetTop = originalRect.top + (screenY - iconCenter.y);
-            const BOOL moved = SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, 0, 0,
-                                            SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+            RECT curRect{};
+            GetWindowRect(host, &curRect);
+            // 溢出窗口移动时必须显式带上宽高：只给 SWP_NOSIZE 时 Explorer 会把窗口塌缩成 0x0，
+            // 即使图标坐标对齐，右键也会落到下面的普通窗口上。
+            const int winW = static_cast<int>(std::max<LONG>(1, curRect.right - curRect.left));
+            const int winH = static_cast<int>(std::max<LONG>(1, curRect.bottom - curRect.top));
+            LOG(L"TrayBridge: native menu overflow visible=%d opened=%d rect=%ld,%ld,%ld,%ld size=%dx%d",
+                IsWindowVisible(host) ? 1 : 0, openedByUs ? 1 : 0, curRect.left, curRect.top,
+                curRect.right, curRect.bottom, winW, winH);
+
+            POINT iconNow = iconCenter;
+            RECT freshRect{};
+            if (queryIconScreenRect(freshRect)) {
+                iconNow.x = (freshRect.left + freshRect.right) / 2;
+                iconNow.y = (freshRect.top + freshRect.bottom) / 2;
+            }
+            int targetLeft = curRect.left + (screenX - iconNow.x);
+            int targetTop = curRect.top + (screenY - iconNow.y);
+            const BOOL moved = SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, winW, winH,
+                                            SWP_NOACTIVATE | SWP_SHOWWINDOW);
             Sleep(320);
 
             // 逐步校正位置：把目标图标中心精确对齐到调用方指定的屏幕坐标。
@@ -912,13 +990,12 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
                 }
                 targetLeft += rx;
                 targetTop += ry;
-                SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, 0, 0,
-                             SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, winW, winH,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 Sleep(80);
             }
 
             // 点击前做双重校验：光标确实落在目标托盘图标的矩形内，且该点最上层窗口属于溢出窗口。
-            // 否则宁可放弃（避免误点溢出窗口背景，弹出 Explorer 的通用“任务栏”右键菜单）。
             if (!aligned && queryIconScreenRect(iconRect)) {
                 const int cx = (iconRect.left + iconRect.right) / 2;
                 const int cy = (iconRect.top + iconRect.bottom) / 2;
@@ -938,9 +1015,9 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
                            FindAncestorByClass(hitWnd, L"TopLevelWindowForOverflowXamlIsland") == host);
             LOG(L"TrayBridge: native menu moved=%d visible=%d aligned=%d insideIcon=%d hitClass=%s "
                 L"icon=%ld,%ld target=%d,%d",
-                moved, IsWindowVisible(host) ? 1 : 0, aligned ? 1 : 0, insideIcon ? 1 : 0,
-                hitCls, (iconRect.left + iconRect.right) / 2, (iconRect.top + iconRect.bottom) / 2,
-                screenX, screenY);
+                moved, IsWindowVisible(host) ? 1 : 0, aligned ? 1 : 0, insideIcon ? 1 : 0, hitCls,
+                (iconRect.left + iconRect.right) / 2, (iconRect.top + iconRect.bottom) / 2, screenX,
+                screenY);
 
             if (aligned && insideIcon && hitHost) {
                 SetCursorPos(screenX, screenY);
@@ -956,7 +1033,13 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
                 LOG(L"TrayBridge: native menu aborted (target icon not under cursor)");
             }
 
-            ShowWindow(host, SW_HIDE);
+            if (openedByUs) {
+                ShowWindow(host, SW_HIDE);
+                if (IsWindow(toggleButton)) {
+                    // 还原 Explorer 的溢出面板开关状态，避免任务栏 ^ 按钮停在“已打开”状态
+                    SendMessageW(toggleButton, BM_CLICK, 0, 0);
+                }
+            }
             SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
             if (wasLayered) {
                 SetLayeredWindowAttributes(host, originalKey, originalAlpha, originalFlags);
@@ -966,6 +1049,15 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
                          SWP_NOSIZE | SWP_NOACTIVATE | (wasVisible ? SWP_SHOWWINDOW : 0));
         }).detach();
     } catch (...) {
+        if (openedByUs && IsWindow(toggleButton)) {
+            SendMessageW(toggleButton, BM_CLICK, 0, 0);
+        }
+        SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
+        if (wasLayered) {
+            SetLayeredWindowAttributes(host, originalKey, originalAlpha, originalFlags);
+        }
+        SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
+                     originalRect.left, originalRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         return false;
     }
     return true;
