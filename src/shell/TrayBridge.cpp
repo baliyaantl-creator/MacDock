@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <commctrl.h>
+#include <cstdlib>
 
 #include "core/Log.h"
 #include "core/MathUtil.h"
@@ -831,14 +832,21 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
     if (now < busyUntil.load(std::memory_order_relaxed)) return true;
     busyUntil.store(now + 1500, std::memory_order_relaxed);
 
+    const HWND matchToolbar = match->toolbar;
     POINT iconCenter{(match->clientRect.left + match->clientRect.right) / 2,
                      (match->clientRect.top + match->clientRect.bottom) / 2};
     MapWindowPoints(match->toolbar, nullptr, &iconCenter, 1);
+    BackgroundTrayApp appRef;
+    appRef.name = app.name;
+    appRef.pinKey = app.pinKey;
+    appRef.tooltip = app.tooltip;
+    appRef.exePath = app.exePath;
+    appRef.pid = app.pid;
     LOG(L"TrayBridge: native menu app=%s toolbar=%p host=%p icon=%d,%d target=%d,%d",
-        app.name.c_str(), match->toolbar, host, iconCenter.x, iconCenter.y, screenX, screenY);
+        app.name.c_str(), matchToolbar, host, iconCenter.x, iconCenter.y, screenX, screenY);
 
     try {
-        std::thread([host, iconCenter, screenX, screenY]() {
+        std::thread([host, matchToolbar, appRef, iconCenter, screenX, screenY]() {
             RECT originalRect{};
             GetWindowRect(host, &originalRect);
             const LONG_PTR originalEx = GetWindowLongPtrW(host, GWL_EXSTYLE);
@@ -851,33 +859,102 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
                 GetLayeredWindowAttributes(host, &originalKey, &originalAlpha, &originalFlags);
             }
 
+            // 显示溢出窗口后 Explorer 会重新排布图标，之前缓存的图标位置可能失效。
+            // 必须在移动后重新读取 TB_GETITEMRECT，算出图标当前真实屏幕矩形。
+            auto queryIconScreenRect = [&](RECT& out) -> bool {
+                std::vector<HWND> toolbars;
+                if (HWND overflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) {
+                    CollectToolbarsDeep(overflow, toolbars);
+                }
+                if (HWND topOverflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
+                    CollectToolbarsDeep(topOverflow, toolbars);
+                }
+                std::vector<NativeTrayButton> buttons;
+                for (HWND tb : toolbars) {
+                    if (tb != matchToolbar) continue;
+                    CollectToolbarTrayButtons(tb, buttons);
+                }
+                for (const auto& button : buttons) {
+                    if (!NativeButtonMatchesApp(button, appRef)) continue;
+                    POINT tl{button.clientRect.left, button.clientRect.top};
+                    POINT br{button.clientRect.right, button.clientRect.bottom};
+                    MapWindowPoints(matchToolbar, nullptr, &tl, 1);
+                    MapWindowPoints(matchToolbar, nullptr, &br, 1);
+                    out = RECT{tl.x, tl.y, br.x, br.y};
+                    return true;
+                }
+                return false;
+            };
+
             // 让系统溢出窗口完全透明但仍可命中，再把它移动到目标图标正对光标的位置。
             // 随后发送一次真实右键，由 Explorer 走原生托盘交互链路通知应用自己弹菜单。
             SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx | WS_EX_LAYERED);
             SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
             ShowWindow(host, SW_SHOWNOACTIVATE);
-            const int dx = screenX - iconCenter.x;
-            const int dy = screenY - iconCenter.y;
-            const int targetLeft = originalRect.left + dx;
-            const int targetTop = originalRect.top + dy;
+            int targetLeft = originalRect.left + (screenX - iconCenter.x);
+            int targetTop = originalRect.top + (screenY - iconCenter.y);
             const BOOL moved = SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, 0, 0,
                                             SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
             Sleep(320);
-            // 部分系统会在显示动画后重新摆放溢出窗口；点击前再校正一次位置。
-            SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, 0, 0,
-                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            Sleep(60);
-            LOG(L"TrayBridge: native menu moved=%d visible=%d", moved, IsWindowVisible(host) ? 1 : 0);
 
-            SetCursorPos(screenX, screenY);
-            INPUT inputs[2]{};
-            inputs[0].type = INPUT_MOUSE;
-            inputs[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
-            inputs[1].type = INPUT_MOUSE;
-            inputs[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-            const UINT sent = SendInput(2, inputs, sizeof(INPUT));
-            LOG(L"TrayBridge: native menu SendInput=%u", sent);
-            Sleep(600);
+            // 逐步校正位置：把目标图标中心精确对齐到调用方指定的屏幕坐标。
+            RECT iconRect{};
+            bool aligned = false;
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                if (!queryIconScreenRect(iconRect)) break;
+                const int cx = (iconRect.left + iconRect.right) / 2;
+                const int cy = (iconRect.top + iconRect.bottom) / 2;
+                const int rx = screenX - cx;
+                const int ry = screenY - cy;
+                if (std::abs(rx) <= 1 && std::abs(ry) <= 1) {
+                    aligned = true;
+                    break;
+                }
+                targetLeft += rx;
+                targetTop += ry;
+                SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, 0, 0,
+                             SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                Sleep(80);
+            }
+
+            // 点击前做双重校验：光标确实落在目标托盘图标的矩形内，且该点最上层窗口属于溢出窗口。
+            // 否则宁可放弃（避免误点溢出窗口背景，弹出 Explorer 的通用“任务栏”右键菜单）。
+            if (!aligned && queryIconScreenRect(iconRect)) {
+                const int cx = (iconRect.left + iconRect.right) / 2;
+                const int cy = (iconRect.top + iconRect.bottom) / 2;
+                aligned = std::abs(screenX - cx) <= 2 && std::abs(screenY - cy) <= 2;
+            }
+            const bool insideIcon = aligned && screenX >= iconRect.left - 2 &&
+                                    screenX <= iconRect.right + 2 && screenY >= iconRect.top - 2 &&
+                                    screenY <= iconRect.bottom + 2;
+
+            POINT clickPt{screenX, screenY};
+            HWND hitWnd = WindowFromPoint(clickPt);
+            wchar_t hitCls[64]{};
+            if (hitWnd) GetClassNameW(hitWnd, hitCls, ARRAYSIZE(hitCls));
+            const bool hitHost =
+                hitWnd && (_wcsicmp(hitCls, L"ToolbarWindow32") == 0 ||
+                           FindAncestorByClass(hitWnd, L"NotifyIconOverflowWindow") == host ||
+                           FindAncestorByClass(hitWnd, L"TopLevelWindowForOverflowXamlIsland") == host);
+            LOG(L"TrayBridge: native menu moved=%d visible=%d aligned=%d insideIcon=%d hitClass=%s "
+                L"icon=%ld,%ld target=%d,%d",
+                moved, IsWindowVisible(host) ? 1 : 0, aligned ? 1 : 0, insideIcon ? 1 : 0,
+                hitCls, (iconRect.left + iconRect.right) / 2, (iconRect.top + iconRect.bottom) / 2,
+                screenX, screenY);
+
+            if (aligned && insideIcon && hitHost) {
+                SetCursorPos(screenX, screenY);
+                INPUT inputs[2]{};
+                inputs[0].type = INPUT_MOUSE;
+                inputs[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+                inputs[1].type = INPUT_MOUSE;
+                inputs[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+                const UINT sent = SendInput(2, inputs, sizeof(INPUT));
+                LOG(L"TrayBridge: native menu SendInput=%u", sent);
+                Sleep(600);
+            } else {
+                LOG(L"TrayBridge: native menu aborted (target icon not under cursor)");
+            }
 
             ShowWindow(host, SW_HIDE);
             SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
