@@ -21,6 +21,8 @@ struct CachedBgIcon {
 
 std::mutex g_iconCacheMutex;
 std::unordered_map<std::wstring, CachedBgIcon> g_bgIconCache;
+std::atomic<bool> g_nativeMenuInFlight{false};
+std::atomic<ULONGLONG> g_nativeMenuInFlightSince{0};
 
 bool IsUsefulTrayButton(const std::wstring& name) {
     if (name.empty()) return false;
@@ -504,6 +506,7 @@ void CollectToolbarTrayButtons(HWND toolbar, std::vector<NativeTrayButton>& out)
         SIZE_T read = 0;
         if (!SendMessageW(toolbar, TB_GETBUTTON, i, reinterpret_cast<LPARAM>(remote))) continue;
         if (!ReadProcessMemory(proc, remote, &tb, sizeof(tb), &read) || read != sizeof(tb)) continue;
+        if ((tb.fsState & TBSTATE_HIDDEN) != 0 || (tb.fsStyle & BTNS_SEP) != 0) continue;
         if (!tb.dwData) continue;
 
         TrayDataHead td{};
@@ -557,27 +560,78 @@ std::wstring ProcessImagePathLower(DWORD pid) {
     return AppResolver::NormalizeLower(out);
 }
 
-bool NativeButtonMatchesApp(const NativeTrayButton& button, const BackgroundTrayApp& app) {
+std::wstring ProcessImagePathLowerCached(DWORD pid, std::unordered_map<DWORD, std::wstring>& cache) {
+    if (pid == 0) return {};
+    if (auto it = cache.find(pid); it != cache.end()) return it->second;
+    std::wstring res = ProcessImagePathLower(pid);
+    cache.emplace(pid, res);
+    return res;
+}
+
+// 精确评分匹配：PID / 可执行文件全路径 / 文件名严格优先；
+// 当能查到按钮真实进程路径且与目标不符时，绝不退回模糊 tooltip 匹配（避免“QQ”误点成“QQ音乐”）。
+int NativeButtonMatchScore(const NativeTrayButton& button, const BackgroundTrayApp& app,
+                           std::unordered_map<DWORD, std::wstring>& pidPathCache) {
+    if (app.pid != 0 && button.ownerPid == app.pid) return 100;
+
     const std::wstring wantExe = AppResolver::NormalizeLower(app.exePath);
     const std::wstring wantName =
-        AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
-    if ((!wantExe.empty() || !wantName.empty()) && button.ownerPid != 0) {
-        const std::wstring haveExe = ProcessImagePathLower(button.ownerPid);
+        wantExe.empty() ? L"" : AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
+
+    std::wstring haveExe;
+    if (button.ownerPid != 0) {
+        haveExe = ProcessImagePathLowerCached(button.ownerPid, pidPathCache);
         if (!haveExe.empty()) {
-            if (haveExe == wantExe) return true;
+            if (!wantExe.empty() && haveExe == wantExe) return 90;
             const std::wstring haveName =
                 AppResolver::NormalizeLower(std::filesystem::path(haveExe).filename().wstring());
-            if (!wantName.empty() && haveName == wantName) return true;
+            if (!wantName.empty() && haveName == wantName) return 80;
+            // 明确属于另一个不同可执行文件的托盘图标，直接排除
+            if (!wantExe.empty() || !wantName.empty()) return 0;
         }
     }
+
     if (!button.tooltip.empty()) {
         const std::wstring tip = AppResolver::NormalizeLower(button.tooltip);
         const std::wstring display = AppResolver::NormalizeLower(app.name);
-        if (!display.empty() && (tip == display || tip.find(display) != std::wstring::npos)) return true;
         const std::wstring appTip = AppResolver::NormalizeLower(app.tooltip);
-        if (!appTip.empty() && (tip == appTip || tip.find(appTip) != std::wstring::npos)) return true;
+        if (!appTip.empty() && tip == appTip) return 60;
+        if (!display.empty() && tip == display) return 55;
+        if (!appTip.empty() && appTip.size() >= 3 && tip.find(appTip) != std::wstring::npos) return 40;
+        if (!display.empty() && display.size() >= 3 && tip.find(display) != std::wstring::npos) return 30;
     }
-    return false;
+    return 0;
+}
+
+bool SelectBestMatchingButton(const std::vector<NativeTrayButton>& buttons, const BackgroundTrayApp& app,
+                              NativeTrayButton& outBest) {
+    std::unordered_map<DWORD, std::wstring> pidPathCache;
+    int bestScore = 0;
+    for (const auto& button : buttons) {
+        if (button.clientRect.right <= button.clientRect.left ||
+            button.clientRect.bottom <= button.clientRect.top) {
+            continue;
+        }
+        const int score = NativeButtonMatchScore(button, app, pidPathCache);
+        if (score > bestScore) {
+            bestScore = score;
+            outBest = button;
+            if (bestScore >= 100) break;
+        }
+    }
+    return bestScore > 0;
+}
+
+void SendDirectToolbarRightClick(const NativeTrayButton& btn, int screenX, int screenY) {
+    if (!btn.toolbar || !IsWindow(btn.toolbar)) return;
+    const int cx = (btn.clientRect.left + btn.clientRect.right) / 2;
+    const int cy = (btn.clientRect.top + btn.clientRect.bottom) / 2;
+    const LPARAM lp = MAKELPARAM(cx, cy);
+    SetCursorPos(screenX, screenY);
+    if (btn.ownerPid != 0) AllowSetForegroundWindow(btn.ownerPid);
+    PostMessageW(btn.toolbar, WM_MOUSEMOVE, 0, lp);
+    PostMessageW(btn.toolbar, WM_RBUTTONDOWN, MK_RBUTTON, lp);
+    PostMessageW(btn.toolbar, WM_RBUTTONUP, 0, lp);
 }
 
 bool IsSafeActivatableMainWindow(HWND hwnd) {
@@ -979,12 +1033,47 @@ bool TrayBridge::InvokeTrayIcon(const std::wstring& name) {
 bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, int screenY) {
     HWND overflowHost = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
     HWND xamlHost = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
-    if (!overflowHost && !xamlHost) return false;
+    HWND trayHost = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!overflowHost && !xamlHost && !trayHost) return false;
 
-    static std::atomic<DWORD> busyUntil{0};
-    const DWORD now = GetTickCount();
-    if (now < busyUntil.load(std::memory_order_relaxed)) return true;
-    busyUntil.store(now + 2500, std::memory_order_relaxed);
+    // 改用精确的 inFlight 锁（清理完立刻解锁，兜底超时 1800ms），彻底消除原先 2.5 秒硬冷却导致的右键无反应
+    const ULONGLONG nowMs = GetTickCount64();
+    bool expected = false;
+    if (!g_nativeMenuInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        if (nowMs - g_nativeMenuInFlightSince.load(std::memory_order_relaxed) < 1800) {
+            return true;
+        }
+    }
+    g_nativeMenuInFlightSince.store(nowMs, std::memory_order_relaxed);
+    auto releaseInFlight = []() {
+        g_nativeMenuInFlight.store(false, std::memory_order_release);
+    };
+
+    // 1. 先零延迟检查主任务栏托盘（Shell_TrayWnd）：若目标图标就在主任务栏上，直接向其 ToolbarWindow32
+    //    投递右键消息即可弹出原生菜单（无需闪开溢出面板，耗时 <5ms）。
+    if (trayHost) {
+        std::vector<HWND> trayToolbars;
+        if (HWND notify = FindWindowExW(trayHost, nullptr, L"TrayNotifyWnd", nullptr)) {
+            CollectToolbarsDeep(notify, trayToolbars);
+        } else {
+            CollectToolbarsDeep(trayHost, trayToolbars);
+        }
+        std::vector<NativeTrayButton> trayButtons;
+        for (HWND tb : trayToolbars) CollectToolbarTrayButtons(tb, trayButtons);
+        NativeTrayButton trayMatch;
+        if (SelectBestMatchingButton(trayButtons, app, trayMatch)) {
+            LOG(L"TrayBridge: native menu direct taskbar app=%s toolbar=%p target=%d,%d",
+                app.name.c_str(), trayMatch.toolbar, screenX, screenY);
+            SendDirectToolbarRightClick(trayMatch, screenX, screenY);
+            releaseInFlight();
+            return true;
+        }
+    }
+
+    if (!overflowHost && !xamlHost) {
+        releaseInFlight();
+        return false;
+    }
 
     HWND host = overflowHost ? overflowHost : xamlHost;
     const bool wasVisible = IsWindowVisible(host) != FALSE;
@@ -999,63 +1088,54 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
     RECT originalRect{};
     GetWindowRect(host, &originalRect);
 
-    // 关键：Windows 10 的溢出面板在被 ^ 按钮打开前，既没有真实尺寸也没有图标布局。
-    // 直接 ShowWindow 只会得到一个 0x0 空窗口，右键自然落在空白处（只弹 Explorer 通用菜单）。
-    // 因此必须先模拟点击任务栏的 ^ 按钮，让 Explorer 自己完成显示与工具栏排版。
+    // 2. Windows 10 溢出面板在被 ^ 按钮打开前无图标布局，先触发 ^ 按钮并高频（5ms）探测工具栏就绪
     bool openedByUs = false;
     HWND toggleButton = nullptr;
     if (!wasVisible) {
         toggleButton = FindOverflowToggleButton();
         if (!toggleButton || !overflowHost) {
-            busyUntil.store(0, std::memory_order_relaxed);
+            releaseInFlight();
             return false;
         }
         SendMessageW(toggleButton, BM_CLICK, 0, 0);
         openedByUs = true;
 
-        // Explorer 只在面板真正显示后才创建/排版 ToolbarWindow32；
-        // 等工具栏就绪后立刻透明化。频繁 SetWindowPos 会打断 Explorer 的排版，因此这里只轮询。
-        for (int i = 0; i < 30; ++i) {
+        for (int i = 0; i < 32; ++i) {
             std::vector<HWND> tbs;
             CollectToolbarsDeep(host, tbs);
             if (!tbs.empty()) break;
-            Sleep(10);
+            Sleep(5);
         }
     }
 
-    // 工具栏就绪后再设为完全透明（仍可命中），避免在屏幕左上角闪现
+    // 工具栏就绪后立刻透明化（alpha=1 保持可点击命中，零视觉闪现）
     SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx | WS_EX_LAYERED);
     SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
 
-    // 在溢出面板里查找目标应用对应的托盘按钮（工具栏可能刚被 Explorer 创建）。
-    auto findMatchButton = [&](NativeTrayButton& outButton, HWND& outHost) -> bool {
+    auto findOverflowMatch = [&](NativeTrayButton& outButton, HWND& outHost) -> bool {
         std::vector<HWND> toolbars;
-        if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) CollectToolbarsDeep(tray, toolbars);
         if (HWND ov = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) CollectToolbarsDeep(ov, toolbars);
         if (HWND xov = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
             CollectToolbarsDeep(xov, toolbars);
         }
         std::vector<NativeTrayButton> buttons;
         for (HWND tb : toolbars) CollectToolbarTrayButtons(tb, buttons);
-        for (const auto& button : buttons) {
-            if (!NativeButtonMatchesApp(button, app)) continue;
-            HWND owner = FindAncestorByClass(button.toolbar, L"NotifyIconOverflowWindow");
-            if (!owner) owner = FindAncestorByClass(button.toolbar, L"TopLevelWindowForOverflowXamlIsland");
-            // 主任务栏上的可见托盘图标在任务栏被隐藏时无法安全模拟点击，回退到自定义菜单。
-            if (!owner) continue;
-            outButton = button;
-            outHost = owner;
-            return true;
-        }
-        return false;
+        NativeTrayButton best;
+        if (!SelectBestMatchingButton(buttons, app, best)) return false;
+        HWND owner = FindAncestorByClass(best.toolbar, L"NotifyIconOverflowWindow");
+        if (!owner) owner = FindAncestorByClass(best.toolbar, L"TopLevelWindowForOverflowXamlIsland");
+        if (!owner) return false;
+        outButton = std::move(best);
+        outHost = owner;
+        return true;
     };
 
     NativeTrayButton matchButton;
     HWND matchHost = nullptr;
-    for (int attempt = 0; attempt < 12; ++attempt) {
-        if (findMatchButton(matchButton, matchHost)) break;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        if (findOverflowMatch(matchButton, matchHost)) break;
         if (!openedByUs) break;
-        Sleep(25);
+        Sleep(8);
     }
 
     if (!matchHost || !matchButton.toolbar) {
@@ -1068,7 +1148,7 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
         }
         SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
                      originalRect.left, originalRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        busyUntil.store(0, std::memory_order_relaxed);
+        releaseInFlight();
         return false;
     }
     host = matchHost;
@@ -1088,28 +1168,35 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
         screenY);
 
     try {
-        std::thread([host, appRef, iconCenter, screenX, screenY, originalEx, originalRect, wasVisible,
-                     wasLayered, originalKey, originalAlpha, originalFlags, openedByUs,
-                     toggleButton]() {
-            // 移动后重新读取 TB_GETITEMRECT，算出目标图标当前真实屏幕矩形。
-            auto queryIconScreenRect = [&](RECT& out) -> bool {
-                std::vector<HWND> toolbars;
-                if (HWND ov = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) CollectToolbarsDeep(ov, toolbars);
-                if (HWND xov = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
-                    CollectToolbarsDeep(xov, toolbars);
-                }
+        std::thread([host, matchToolbar, matchButton, appRef, iconCenter, screenX, screenY, originalEx,
+                     originalRect, wasVisible, wasLayered, originalKey, originalAlpha, originalFlags,
+                     openedByUs, toggleButton]() {
+            struct Guard {
+                ~Guard() { g_nativeMenuInFlight.store(false, std::memory_order_release); }
+            } guard;
+
+            // 仅查询已锁定的 matchToolbar，省去重复枚举全桌面窗口树
+            auto queryIconScreenRect = [&](RECT& out, NativeTrayButton& outBtn) -> bool {
                 std::vector<NativeTrayButton> buttons;
-                for (HWND tb : toolbars) CollectToolbarTrayButtons(tb, buttons);
-                for (const auto& button : buttons) {
-                    if (!NativeButtonMatchesApp(button, appRef)) continue;
-                    POINT tl{button.clientRect.left, button.clientRect.top};
-                    POINT br{button.clientRect.right, button.clientRect.bottom};
-                    MapWindowPoints(button.toolbar, nullptr, &tl, 1);
-                    MapWindowPoints(button.toolbar, nullptr, &br, 1);
-                    out = RECT{tl.x, tl.y, br.x, br.y};
-                    return true;
-                }
-                return false;
+                CollectToolbarTrayButtons(matchToolbar, buttons);
+                if (!SelectBestMatchingButton(buttons, appRef, outBtn)) return false;
+                POINT tl{outBtn.clientRect.left, outBtn.clientRect.top};
+                POINT br{outBtn.clientRect.right, outBtn.clientRect.bottom};
+                MapWindowPoints(outBtn.toolbar, nullptr, &tl, 1);
+                MapWindowPoints(outBtn.toolbar, nullptr, &br, 1);
+                out = RECT{tl.x, tl.y, br.x, br.y};
+                return true;
+            };
+
+            auto checkHitHost = [&](wchar_t (&hitCls)[64]) -> bool {
+                hitCls[0] = L'\0';
+                POINT clickPt{screenX, screenY};
+                HWND hitWnd = WindowFromPoint(clickPt);
+                if (!hitWnd) return false;
+                GetClassNameW(hitWnd, hitCls, ARRAYSIZE(hitCls));
+                return _wcsicmp(hitCls, L"ToolbarWindow32") == 0 ||
+                       FindAncestorByClass(hitWnd, L"NotifyIconOverflowWindow") == host ||
+                       FindAncestorByClass(hitWnd, L"TopLevelWindowForOverflowXamlIsland") == host;
             };
 
             SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx | WS_EX_LAYERED);
@@ -1117,64 +1204,53 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
 
             RECT curRect{};
             GetWindowRect(host, &curRect);
-            // 溢出窗口移动时必须显式带上宽高：只给 SWP_NOSIZE 时 Explorer 会把窗口塌缩成 0x0，
-            // 即使图标坐标对齐，右键也会落到下面的普通窗口上。
             const int winW = static_cast<int>(std::max<LONG>(1, curRect.right - curRect.left));
             const int winH = static_cast<int>(std::max<LONG>(1, curRect.bottom - curRect.top));
-            LOG(L"TrayBridge: native menu overflow visible=%d opened=%d rect=%ld,%ld,%ld,%ld size=%dx%d",
-                IsWindowVisible(host) ? 1 : 0, openedByUs ? 1 : 0, curRect.left, curRect.top,
-                curRect.right, curRect.bottom, winW, winH);
 
-            POINT iconNow = iconCenter;
-            RECT freshRect{};
-            if (queryIconScreenRect(freshRect)) {
-                iconNow.x = (freshRect.left + freshRect.right) / 2;
-                iconNow.y = (freshRect.top + freshRect.bottom) / 2;
-            }
-            int targetLeft = curRect.left + (screenX - iconNow.x);
-            int targetTop = curRect.top + (screenY - iconNow.y);
+            int targetLeft = curRect.left + (screenX - iconCenter.x);
+            int targetTop = curRect.top + (screenY - iconCenter.y);
             const BOOL moved = SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, winW, winH,
                                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            Sleep(320);
 
-            // 逐步校正位置：把目标图标中心精确对齐到调用方指定的屏幕坐标。
+            // 快速闭环对齐与 Z-order 提升（12ms 步进，通常 15~30ms 即完成，替代原先 320ms+80ms*4 死等！）
             RECT iconRect{};
+            NativeTrayButton latestBtn = matchButton;
             bool aligned = false;
-            for (int attempt = 0; attempt < 4; ++attempt) {
-                if (!queryIconScreenRect(iconRect)) break;
+            bool insideIcon = false;
+            bool hitHost = false;
+            wchar_t hitCls[64]{};
+
+            for (int attempt = 0; attempt < 10; ++attempt) {
+                Sleep(attempt == 0 ? 12 : 15);
+                if (!queryIconScreenRect(iconRect, latestBtn)) break;
+
                 const int cx = (iconRect.left + iconRect.right) / 2;
                 const int cy = (iconRect.top + iconRect.bottom) / 2;
                 const int rx = screenX - cx;
                 const int ry = screenY - cy;
-                if (std::abs(rx) <= 1 && std::abs(ry) <= 1) {
-                    aligned = true;
-                    break;
+                aligned = (std::abs(rx) <= 2 && std::abs(ry) <= 2);
+                insideIcon = aligned && screenX >= iconRect.left - 2 && screenX <= iconRect.right + 2 &&
+                             screenY >= iconRect.top - 2 && screenY <= iconRect.bottom + 2;
+
+                if (!aligned) {
+                    targetLeft += rx;
+                    targetTop += ry;
+                    SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, winW, winH,
+                                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    continue;
                 }
-                targetLeft += rx;
-                targetTop += ry;
+
+                hitHost = checkHitHost(hitCls);
+                if (insideIcon && hitHost) break;
+
+                // 若被其它 TOPMOST 窗口（如 MacDockTrayPopup / 游戏叠加窗）遮挡，强制抬升到 TOPMOST 最顶层
+                SetWindowPos(host, HWND_NOTOPMOST, targetLeft, targetTop, winW, winH,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
                 SetWindowPos(host, HWND_TOPMOST, targetLeft, targetTop, winW, winH,
                              SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                Sleep(80);
+                BringWindowToTop(host);
             }
 
-            // 点击前做双重校验：光标确实落在目标托盘图标的矩形内，且该点最上层窗口属于溢出窗口。
-            if (!aligned && queryIconScreenRect(iconRect)) {
-                const int cx = (iconRect.left + iconRect.right) / 2;
-                const int cy = (iconRect.top + iconRect.bottom) / 2;
-                aligned = std::abs(screenX - cx) <= 2 && std::abs(screenY - cy) <= 2;
-            }
-            const bool insideIcon = aligned && screenX >= iconRect.left - 2 &&
-                                    screenX <= iconRect.right + 2 && screenY >= iconRect.top - 2 &&
-                                    screenY <= iconRect.bottom + 2;
-
-            POINT clickPt{screenX, screenY};
-            HWND hitWnd = WindowFromPoint(clickPt);
-            wchar_t hitCls[64]{};
-            if (hitWnd) GetClassNameW(hitWnd, hitCls, ARRAYSIZE(hitCls));
-            const bool hitHost =
-                hitWnd && (_wcsicmp(hitCls, L"ToolbarWindow32") == 0 ||
-                           FindAncestorByClass(hitWnd, L"NotifyIconOverflowWindow") == host ||
-                           FindAncestorByClass(hitWnd, L"TopLevelWindowForOverflowXamlIsland") == host);
             LOG(L"TrayBridge: native menu moved=%d visible=%d aligned=%d insideIcon=%d hitClass=%s "
                 L"icon=%ld,%ld target=%d,%d",
                 moved, IsWindowVisible(host) ? 1 : 0, aligned ? 1 : 0, insideIcon ? 1 : 0, hitCls,
@@ -1190,9 +1266,13 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
                 inputs[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
                 const UINT sent = SendInput(2, inputs, sizeof(INPUT));
                 LOG(L"TrayBridge: native menu SendInput=%u", sent);
-                Sleep(600);
+                Sleep(180);
             } else {
-                LOG(L"TrayBridge: native menu aborted (target icon not under cursor)");
+                // 即使仍被提权叠加窗遮挡，也回退到向 ToolbarWindow32 直接投递右键消息，绝不直接放弃无反应！
+                LOG(L"TrayBridge: native menu occluded (hitClass=%s), fallback to direct toolbar right-click",
+                    hitCls);
+                SendDirectToolbarRightClick(latestBtn, screenX, screenY);
+                Sleep(140);
             }
 
             if (openedByUs) {
@@ -1220,7 +1300,7 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
         }
         SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
                      originalRect.left, originalRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
-        busyUntil.store(0, std::memory_order_relaxed);
+        releaseInFlight();
         return false;
     }
     return true;
