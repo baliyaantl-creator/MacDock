@@ -1,10 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -26,7 +29,7 @@ public:
     NotificationFeed();
     ~NotificationFeed();
 
-    void RequestRefresh();
+    void RequestRefresh(bool force = false);
     std::vector<SystemNotificationItem> Items() const;
     size_t UnreadCount() const;
     bool PopNewBanner(SystemNotificationItem& outItem);
@@ -54,17 +57,28 @@ private:
         std::unordered_set<uint64_t> seenIds;
         std::vector<SystemNotificationItem> pendingBanners;
         bool initializedSeen = false;
-        std::atomic<bool> refreshing{false};
+
+        // 常驻 MTA 工作线程同步状态（合并刷新/移除请求，彻底杜绝周期性 detach 线程与 MTA 反复销毁）
+        std::mutex wakeMutex;
+        std::condition_variable wakeCv;
+        bool pendingRefresh = false;
+        bool forceRefresh = false;
+        bool pendingClearAll = false;
+        std::vector<uint32_t> pendingDismissWinrtIds;
         std::atomic<bool> shuttingDown{false};
     };
 
+    void EnsureWorkerStarted();
     static void CALLBACK ToastWinEventProc(HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject,
                                            LONG idChild, DWORD idEventThread, DWORD dwmsEventTime);
-    static void RefreshWorker(const std::shared_ptr<SharedState>& state);
+    static void WorkerLoop(const std::shared_ptr<SharedState>& state);
 
     std::shared_ptr<SharedState> m_state;
+    std::mutex m_workerStartMutex;
+    std::thread m_worker;
     HWINEVENTHOOK m_toastHook = nullptr;
     HWINEVENTHOOK m_uncloakHook = nullptr;
     bool m_suppressionEnabled = false;
     ULONGLONG m_lastWpnStamp = 0;
+    std::wstring m_cachedWpnDbPath;
 };

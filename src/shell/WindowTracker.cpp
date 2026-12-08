@@ -181,28 +181,32 @@ void WindowTracker::Start(HWND notifyHwnd, UINT notifyMsg) {
     s_instance = this;
 
     constexpr DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-    m_hookSystem = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
-                                   &WindowTracker::WinEventProc, 0, 0, flags);
-    m_hookObject = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_NAMECHANGE, nullptr,
-                                   &WindowTracker::WinEventProc, 0, 0, flags);
+    // 精确订阅所需事件，避免订阅涵盖 EVENT_OBJECT_LOCATIONCHANGE / FOCUS / STATECHANGE 的宽范围导致消息队列风暴
+    m_hookForeground = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
+                                       &WindowTracker::WinEventProc, 0, 0, flags);
+    m_hookMinimize = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+                                     &WindowTracker::WinEventProc, 0, 0, flags);
+    m_hookObjectLifecycle = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, nullptr,
+                                            &WindowTracker::WinEventProc, 0, 0, flags);
+    m_hookNameChange = SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, nullptr,
+                                       &WindowTracker::WinEventProc, 0, 0, flags);
     m_hookCloak = SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
                                   &WindowTracker::WinEventProc, 0, 0, flags);
     Refresh();
 }
 
 void WindowTracker::Stop() {
-    if (m_hookSystem) {
-        UnhookWinEvent(m_hookSystem);
-        m_hookSystem = nullptr;
-    }
-    if (m_hookObject) {
-        UnhookWinEvent(m_hookObject);
-        m_hookObject = nullptr;
-    }
-    if (m_hookCloak) {
-        UnhookWinEvent(m_hookCloak);
-        m_hookCloak = nullptr;
-    }
+    auto unhook = [](HWINEVENTHOOK& h) {
+        if (h) {
+            UnhookWinEvent(h);
+            h = nullptr;
+        }
+    };
+    unhook(m_hookForeground);
+    unhook(m_hookMinimize);
+    unhook(m_hookObjectLifecycle);
+    unhook(m_hookNameChange);
+    unhook(m_hookCloak);
     if (s_instance == this) s_instance = nullptr;
 }
 
@@ -223,6 +227,19 @@ void CALLBACK WindowTracker::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
             event != EVENT_OBJECT_NAMECHANGE && event != EVENT_OBJECT_CLOAKED &&
             event != EVENT_OBJECT_UNCLOAKED) {
             return;
+        }
+        // 过滤 Explorer Shell 窗口 / 不可见工具窗口的噪声事件（特别是高频 NAMECHANGE）
+        if (event != EVENT_OBJECT_DESTROY && event != EVENT_OBJECT_HIDE) {
+            wchar_t cls[96]{};
+            if (GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0 && IsIgnoredWindowClass(cls)) {
+                return;
+            }
+            if (event == EVENT_OBJECT_NAMECHANGE) {
+                if (!IsWindowVisible(hwnd)) return;
+                const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                if ((exStyle & WS_EX_TOOLWINDOW) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) return;
+                if (GetWindow(hwnd, GW_OWNER) != nullptr && (exStyle & WS_EX_APPWINDOW) == 0) return;
+            }
         }
     } else if (event != EVENT_SYSTEM_FOREGROUND && event != EVENT_SYSTEM_MINIMIZEEND) {
         return;

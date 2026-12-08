@@ -90,6 +90,7 @@ private:
         POINT dragOffset{};
         int calYear = 2026;
         int calMonth = 1;
+        int calLastDrawnDay = 0;
 
         // 便签组件直接编辑状态
         bool editingNote = false;
@@ -148,6 +149,8 @@ private:
     int m_monTopPx = 0;
     std::wstring m_weatherCity;
     std::wstring m_quickNote;
+    std::wstring m_desktopUserDir;
+    std::wstring m_desktopPublicDir;
 
     std::vector<std::unique_ptr<WidgetInstance>> m_instances;
 };

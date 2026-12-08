@@ -129,7 +129,7 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
 
     m_bgRefreshCounter = 0;
     RefreshStatus();
-    SetTimer(m_hwnd, kTimerClock, 2000, nullptr);
+    SetTimer(m_hwnd, kTimerClock, 3000, nullptr);
 }
 
 void MenuBarWindow::SetFullscreenHidden(bool hidden) {
@@ -180,6 +180,7 @@ void MenuBarWindow::SetActiveAppName(const std::wstring& appName) {
 }
 
 void MenuBarWindow::RefreshStatus() {
+    if (m_fullscreenHidden) return;
     const std::wstring newClock = FormatMacClock();
     const bool newWifi = SystemAudio::IsNetworkConnected();
     float newVol = m_volumeLevel;
@@ -190,7 +191,7 @@ void MenuBarWindow::RefreshStatus() {
         m_callbacks.getUnreadNotificationCount ? m_callbacks.getUnreadNotificationCount() : 0;
 
     bool bgChanged = false;
-    if (m_bgApps.empty() || (++m_bgRefreshCounter % 4 == 0)) {
+    if (m_bgApps.empty() || (++m_bgRefreshCounter % 3 == 0)) {
         auto freshBg = TrayBridge::EnumerateBackgroundApps(64);
         if (freshBg.size() != m_bgApps.size()) {
             bgChanged = true;

@@ -222,6 +222,7 @@ void DesktopWidgetsWindow::CreateInstance(const WidgetConfig& cfg) {
     GetLocalTime(&now);
     inst->calYear = now.wYear;
     inst->calMonth = now.wMonth;
+    inst->calLastDrawnDay = now.wYear * 10000 + now.wMonth * 100 + now.wDay;
 
     inst->hwnd = CreateWindowExW(
         WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, kWidgetsClass,
@@ -313,10 +314,13 @@ void CollectDesktopLaunchItems(const std::wstring& dir, std::vector<DesktopWidge
 bool DesktopWidgetsWindow::RefreshLaunchpadItems(WidgetInstance& w) {
     if (w.cfg.type != L"launchpad") return false;
 
+    if (m_desktopUserDir.empty()) m_desktopUserDir = Str::KnownFolder(FOLDERID_Desktop);
+    if (m_desktopPublicDir.empty()) m_desktopPublicDir = Str::KnownFolder(FOLDERID_PublicDesktop);
+
     std::vector<DesktopLaunchItem> fresh;
     std::unordered_set<std::wstring> seen;
-    CollectDesktopLaunchItems(Str::KnownFolder(FOLDERID_Desktop), fresh, seen);
-    CollectDesktopLaunchItems(Str::KnownFolder(FOLDERID_PublicDesktop), fresh, seen);
+    CollectDesktopLaunchItems(m_desktopUserDir, fresh, seen);
+    CollectDesktopLaunchItems(m_desktopPublicDir, fresh, seen);
     std::sort(fresh.begin(), fresh.end(), [](const DesktopLaunchItem& a, const DesktopLaunchItem& b) {
         if (a.isFolder != b.isFolder) return a.isFolder;
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
@@ -995,18 +999,41 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
                 return 0;
             }
             if (wParam == kTimerWidgetTick && m_enabled) {
-                if (w.cfg.type == L"sysmon") m_metrics = m_sampler.SampleMetrics();
-                if (w.cfg.type == L"battery") m_battery = SystemAudio::QueryBattery();
-                if (w.cfg.type == L"music" && m_media) m_mediaSnap = m_media->Snapshot();
-                if (w.cfg.type == L"weather" && m_weather) m_weather->RequestRefresh(m_weatherCity, false);
-                if (w.cfg.type == L"pomodoro" && w.pomoRunning) {
-                    if (w.pomoRemainSec > 0) --w.pomoRemainSec;
-                    else w.pomoRunning = false;
+                bool needRedraw = false;
+                if (w.cfg.type == L"clock") {
+                    needRedraw = true;
+                } else if (w.cfg.type == L"sysmon") {
+                    m_metrics = m_sampler.SampleMetrics();
+                    needRedraw = true;
+                } else if (w.cfg.type == L"battery") {
+                    m_battery = SystemAudio::QueryBattery();
+                    needRedraw = true;
+                } else if (w.cfg.type == L"music") {
+                    if (m_media) m_mediaSnap = m_media->Snapshot();
+                    needRedraw = true;
+                } else if (w.cfg.type == L"weather") {
+                    if (m_weather) m_weather->RequestRefresh(m_weatherCity, false);
+                    needRedraw = true;
+                } else if (w.cfg.type == L"pomodoro") {
+                    if (w.pomoRunning) {
+                        if (w.pomoRemainSec > 0) --w.pomoRemainSec;
+                        else w.pomoRunning = false;
+                        needRedraw = true;
+                    }
+                } else if (w.cfg.type == L"calendar") {
+                    SYSTEMTIME st{};
+                    GetLocalTime(&st);
+                    const int dayKey = st.wYear * 10000 + st.wMonth * 100 + st.wDay;
+                    if (dayKey != w.calLastDrawnDay) {
+                        w.calLastDrawnDay = dayKey;
+                        needRedraw = true;
+                    }
+                } else if (w.cfg.type == L"launchpad") {
+                    if (++w.launchRefreshTick % 5 == 0) {
+                        needRedraw = RefreshLaunchpadItems(w);
+                    }
                 }
-                if (w.cfg.type == L"launchpad" && (++w.launchRefreshTick % 2 == 0)) {
-                    RefreshLaunchpadItems(w);
-                }
-                RedrawWidget(w);
+                if (needRedraw) RedrawWidget(w);
             }
             return 0;
 

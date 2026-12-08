@@ -1546,17 +1546,17 @@ void DockWindow::DispatchPendingNotifications() {
 void DockWindow::PollBackgroundFeeds() {
     ++m_bgPollTick;
 
-    // 1. 持续清扫 Windows 11 原生右下角 Toast，并 260ms 极速感知 wpndatabase.db(-wal) 新通知落库！
+    // 1. 持续清扫 Windows 11 原生右下角 Toast，并每 ~1s 极速感知 wpndatabase.db(-wal) 新通知落库！
     if (m_config.suppressNativeToast && m_notificationFeed.SuppressVisibleNativeToasts()) {
-        m_notificationFeed.RequestRefresh();
+        m_notificationFeed.RequestRefresh(true);
     }
-    if (m_notificationFeed.PollWpnFileChanged()) {
-        m_notificationFeed.RequestRefresh();
+    if ((m_bgPollTick % 4 == 0) && m_notificationFeed.PollWpnFileChanged()) {
+        m_notificationFeed.RequestRefresh(true);
     }
 
-    // 2. 媒体与实时同步歌词：每 2 个周期 (~0.52s) 轻量轮询，驱动 Dock 音乐胶囊与灵动岛同步更新
+    // 2. 媒体与实时同步歌词：每 2 个周期 (~0.52s) 仅读取纯内存 Snapshot（本地平滑插值进度与歌词），
+    //    SMTC 数据改由 MediaSession 常驻 MTA 事件订阅驱动，不再每 0.52s 击打 explorer/NPSM！
     if ((m_config.showDockMusic || m_config.dynamicIslandEnabled) && (m_bgPollTick % 2 == 0)) {
-        m_mediaSession.RequestRefresh();
         if (m_config.showDockMusic) RefreshMusicSlotIfChanged();
         if (m_config.dynamicIslandEnabled) m_dynamicIsland.RefreshMedia();
     }
@@ -1568,13 +1568,14 @@ void DockWindow::PollBackgroundFeeds() {
         }
     }
 
-    // 4. 通知兜底与菜单栏后台常驻应用：每 6 个周期 (~1.56s) 刷新一次
-    if (m_bgPollTick % 6 == 0) {
-        m_notificationFeed.RequestRefresh();
-        m_menuBar.RefreshStatus();
-        // 托盘应用可能没有任何窗口事件（例如彻底隐藏到托盘后退出），
-        // 定期同步一次，确保左侧固定图标能及时恢复/隐藏。
-        if (m_config.pinnedAppsMoveToRight) SyncRunningApps();
+    // 4. 托盘驻留状态定期核对（每 ~4.16s）；菜单栏状态由 MenuBarWindow 自身定时器驱动，避免重复刷新。
+    if (m_config.pinnedAppsMoveToRight && (m_bgPollTick % 16 == 0)) {
+        SyncRunningApps();
+    }
+
+    // 5. 通知兜底轮询（每 ~31s；平时由 WinRT NotificationChanged + wpndatabase.db 文件监听即时触发）
+    if (m_bgPollTick % 120 == 0) {
+        m_notificationFeed.RequestRefresh(false);
     }
     DispatchPendingNotifications();
 }
@@ -3495,7 +3496,7 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             return 0;
         }
         case kWindowEventMessage:
-            SetTimer(hwnd, kTimerWindowSync, 45, nullptr);
+            SetTimer(hwnd, kTimerWindowSync, 160, nullptr);
             return 0;
         case kToastInterceptedMessage:
             // 已拦截并隐藏右下角原生 Toast，立即安排拉取最新通知并交由灵动岛或右上角菜单栏弹出
@@ -3509,7 +3510,7 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 CheckOcclusion();
             } else if (wParam == kTimerToastFetch) {
                 KillTimer(hwnd, kTimerToastFetch);
-                m_notificationFeed.RequestRefresh();
+                m_notificationFeed.RequestRefresh(true);
                 SetTimer(hwnd, kTimerToastDispatch, 240, nullptr);
             } else if (wParam == kTimerToastDispatch) {
                 KillTimer(hwnd, kTimerToastDispatch);

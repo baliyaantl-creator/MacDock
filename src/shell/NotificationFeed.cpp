@@ -198,10 +198,10 @@ std::wstring FriendlyHandlerName(const std::wstring& primaryId) {
     return s.empty() ? L"系统通知" : s;
 }
 
-bool TryReadWinRtNotifications(std::vector<SystemNotificationItem>& out) {
+bool TryReadWinRtNotifications(const wunm::UserNotificationListener& listener,
+                               std::vector<SystemNotificationItem>& out) {
+    if (!listener) return false;
     try {
-        const auto listener = wunm::UserNotificationListener::Current();
-        if (!listener) return false;
         const auto status = listener.GetAccessStatus();
         if (status != wunm::UserNotificationListenerAccessStatus::Allowed) return false;
 
@@ -246,13 +246,10 @@ bool TryReadWinRtNotifications(std::vector<SystemNotificationItem>& out) {
     }
 }
 
-void ReadWpnDatabaseFallback(std::vector<SystemNotificationItem>& out) {
+void ReadWpnDatabaseFallback(const std::wstring& srcDb, std::vector<SystemNotificationItem>& out) {
     static WinSqliteApi sq;
     if (!sq.Load()) return;
-
-    const std::wstring localApp = Str::KnownFolder(FOLDERID_LocalAppData);
-    if (localApp.empty()) return;
-    const std::wstring srcDb = localApp + L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db";
+    if (srcDb.empty()) return;
     if (GetFileAttributesW(srcDb.c_str()) == INVALID_FILE_ATTRIBUTES) return;
 
     wchar_t tmpDir[MAX_PATH]{};
@@ -353,7 +350,23 @@ NotificationFeed::NotificationFeed() : m_state(std::make_shared<SharedState>()) 
 
 NotificationFeed::~NotificationFeed() {
     ConfigureNativeToastSuppression(false, nullptr, 0);
-    if (m_state) m_state->shuttingDown.store(true);
+    if (m_state) {
+        m_state->shuttingDown.store(true);
+        {
+            std::lock_guard<std::mutex> lock(m_state->wakeMutex);
+        }
+        m_state->wakeCv.notify_all();
+    }
+    if (m_worker.joinable()) m_worker.join();
+}
+
+void NotificationFeed::EnsureWorkerStarted() {
+    std::lock_guard<std::mutex> lock(m_workerStartMutex);
+    if (!m_state || m_state->shuttingDown.load()) return;
+    if (!m_worker.joinable()) {
+        auto state = m_state;
+        m_worker = std::thread([state]() { WorkerLoop(state); });
+    }
 }
 
 void CALLBACK NotificationFeed::ToastWinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd, LONG idObject,
@@ -387,8 +400,11 @@ bool NotificationFeed::SuppressVisibleNativeToasts() {
 }
 
 bool NotificationFeed::PollWpnFileChanged() {
-    const std::wstring localApp = Str::KnownFolder(FOLDERID_LocalAppData);
-    if (localApp.empty()) return false;
+    if (m_cachedWpnDbPath.empty()) {
+        const std::wstring localApp = Str::KnownFolder(FOLDERID_LocalAppData);
+        if (localApp.empty()) return false;
+        m_cachedWpnDbPath = localApp + L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db";
+    }
 
     auto readStamp = [](const std::wstring& path) -> ULONGLONG {
         WIN32_FILE_ATTRIBUTE_DATA fad{};
@@ -399,8 +415,8 @@ bool NotificationFeed::PollWpnFileChanged() {
         return ft ^ (sz * 2654435761ull);
     };
 
-    const std::wstring base = localApp + L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db";
-    const ULONGLONG stamp = readStamp(base) ^ (readStamp(base + L"-wal") << 1);
+    const ULONGLONG stamp =
+        readStamp(m_cachedWpnDbPath) ^ (readStamp(m_cachedWpnDbPath + L"-wal") << 1);
     if (stamp == 0) return false;
     if (m_lastWpnStamp == 0) {
         m_lastWpnStamp = stamp;
@@ -443,46 +459,140 @@ void NotificationFeed::ConfigureNativeToastSuppression(bool enabled, HWND notify
     SuppressVisibleNativeToasts();
 }
 
-void NotificationFeed::RequestRefresh() {
-    if (!m_state) return;
-    bool expected = false;
-    if (!m_state->refreshing.compare_exchange_strong(expected, true)) return;
+void NotificationFeed::RequestRefresh(bool force) {
+    if (!m_state || m_state->shuttingDown.load()) return;
+    EnsureWorkerStarted();
+    {
+        std::lock_guard<std::mutex> lock(m_state->wakeMutex);
+        m_state->pendingRefresh = true;
+        if (force) m_state->forceRefresh = true;
+    }
+    m_state->wakeCv.notify_one();
+}
 
-    auto state = m_state;
-    std::thread([state]() {
+void NotificationFeed::WorkerLoop(const std::shared_ptr<SharedState>& state) {
+    bool apartmentInit = false;
+    try {
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+        apartmentInit = true;
+    } catch (...) {
+        return;
+    }
+
+    std::wstring wpnDbPath;
+    if (const std::wstring localApp = Str::KnownFolder(FOLDERID_LocalAppData); !localApp.empty()) {
+        wpnDbPath = localApp + L"\\Microsoft\\Windows\\Notifications\\wpndatabase.db";
+    }
+
+    wunm::UserNotificationListener listener{nullptr};
+    winrt::event_token changedTok{};
+    try {
+        listener = wunm::UserNotificationListener::Current();
+        if (listener && listener.GetAccessStatus() == wunm::UserNotificationListenerAccessStatus::Allowed) {
+            std::weak_ptr<SharedState> weakState = state;
+            try {
+                changedTok = listener.NotificationChanged([weakState](const auto&, const auto&) {
+                    if (auto s = weakState.lock()) {
+                        {
+                            std::lock_guard<std::mutex> lock(s->wakeMutex);
+                            s->pendingRefresh = true;
+                            s->forceRefresh = true;
+                        }
+                        s->wakeCv.notify_one();
+                    }
+                });
+            } catch (...) {
+                changedTok = {};
+            }
+        }
+    } catch (...) {
+        listener = nullptr;
+    }
+
+    auto lastFetch = std::chrono::steady_clock::time_point{};
+
+    while (!state->shuttingDown.load()) {
+        bool doRefresh = false;
+        bool doForce = false;
+        bool doClearAll = false;
+        std::vector<uint32_t> dismissIds;
+
+        {
+            std::unique_lock<std::mutex> lock(state->wakeMutex);
+            state->wakeCv.wait(lock, [&]() {
+                return state->shuttingDown.load() || state->pendingRefresh || state->pendingClearAll ||
+                       !state->pendingDismissWinrtIds.empty();
+            });
+            if (state->shuttingDown.load()) break;
+
+            doRefresh = state->pendingRefresh;
+            doForce = state->forceRefresh;
+            doClearAll = state->pendingClearAll;
+            dismissIds.swap(state->pendingDismissWinrtIds);
+
+            state->pendingRefresh = false;
+            state->forceRefresh = false;
+            state->pendingClearAll = false;
+        }
+
+        if (doClearAll && listener) {
+            try {
+                listener.ClearNotifications();
+            } catch (...) {
+            }
+        } else if (!dismissIds.empty() && listener) {
+            for (uint32_t id : dismissIds) {
+                try {
+                    listener.RemoveNotification(id);
+                } catch (...) {
+                }
+            }
+        }
+
+        if (!doRefresh || state->shuttingDown.load()) continue;
+
+        const auto now = std::chrono::steady_clock::now();
+        if (!doForce && lastFetch.time_since_epoch().count() > 0 &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - lastFetch).count() < 1000) {
+            continue;
+        }
+        lastFetch = now;
+
+        std::vector<SystemNotificationItem> fresh;
+        if (!TryReadWinRtNotifications(listener, fresh)) {
+            ReadWpnDatabaseFallback(wpnDbPath, fresh);
+        }
+
+        if (state->shuttingDown.load()) break;
+        std::lock_guard<std::mutex> lock(state->mutex);
+
+        std::vector<SystemNotificationItem> filtered;
+        filtered.reserve(fresh.size());
+        for (auto& item : fresh) {
+            if (state->dismissedIds.count(item.id) > 0) continue;
+            if (state->initializedSeen && state->seenIds.count(item.id) == 0) {
+                state->pendingBanners.push_back(item);
+            }
+            state->seenIds.insert(item.id);
+            filtered.push_back(std::move(item));
+        }
+        state->initializedSeen = true;
+        state->items = std::move(filtered);
+    }
+
+    if (listener) {
         try {
-            winrt::init_apartment(winrt::apartment_type::multi_threaded);
-            RefreshWorker(state);
+            if (changedTok.value != 0) listener.NotificationChanged(changedTok);
+        } catch (...) {
+        }
+        listener = nullptr;
+    }
+    if (apartmentInit) {
+        try {
             winrt::uninit_apartment();
         } catch (...) {
         }
-        state->refreshing.store(false);
-    }).detach();
-}
-
-void NotificationFeed::RefreshWorker(const std::shared_ptr<SharedState>& state) {
-    if (state->shuttingDown.load()) return;
-
-    std::vector<SystemNotificationItem> fresh;
-    if (!TryReadWinRtNotifications(fresh)) {
-        ReadWpnDatabaseFallback(fresh);
     }
-
-    if (state->shuttingDown.load()) return;
-    std::lock_guard<std::mutex> lock(state->mutex);
-
-    std::vector<SystemNotificationItem> filtered;
-    filtered.reserve(fresh.size());
-    for (auto& item : fresh) {
-        if (state->dismissedIds.count(item.id) > 0) continue;
-        if (state->initializedSeen && state->seenIds.count(item.id) == 0) {
-            state->pendingBanners.push_back(item);
-        }
-        state->seenIds.insert(item.id);
-        filtered.push_back(std::move(item));
-    }
-    state->initializedSeen = true;
-    state->items = std::move(filtered);
 }
 
 std::vector<SystemNotificationItem> NotificationFeed::Items() const {
@@ -521,16 +631,12 @@ void NotificationFeed::Dismiss(uint64_t id) {
         }
     }
     if (winrtId != 0) {
-        std::thread([winrtId]() {
-            try {
-                winrt::init_apartment(winrt::apartment_type::multi_threaded);
-                if (const auto l = wunm::UserNotificationListener::Current()) {
-                    l.RemoveNotification(winrtId);
-                }
-                winrt::uninit_apartment();
-            } catch (...) {
-            }
-        }).detach();
+        EnsureWorkerStarted();
+        {
+            std::lock_guard<std::mutex> lock(m_state->wakeMutex);
+            m_state->pendingDismissWinrtIds.push_back(winrtId);
+        }
+        m_state->wakeCv.notify_one();
     }
 }
 
@@ -547,15 +653,11 @@ void NotificationFeed::ClearAll() {
         m_state->pendingBanners.clear();
     }
     if (hadWinRt) {
-        std::thread([]() {
-            try {
-                winrt::init_apartment(winrt::apartment_type::multi_threaded);
-                if (const auto l = wunm::UserNotificationListener::Current()) {
-                    l.ClearNotifications();
-                }
-                winrt::uninit_apartment();
-            } catch (...) {
-            }
-        }).detach();
+        EnsureWorkerStarted();
+        {
+            std::lock_guard<std::mutex> lock(m_state->wakeMutex);
+            m_state->pendingClearAll = true;
+        }
+        m_state->wakeCv.notify_one();
     }
 }

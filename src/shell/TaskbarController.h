@@ -48,7 +48,8 @@ private:
     HINSTANCE m_hInst = nullptr;
     HWND m_dockInputHwnd = nullptr;
     HWND m_guardHwnd = nullptr;
-    HWINEVENTHOOK m_watchdogHook = nullptr;
+    HWINEVENTHOOK m_watchdogShowHook = nullptr;
+    HWINEVENTHOOK m_watchdogLocHook = nullptr;
 
     TaskbarMode m_mode = TaskbarMode::Keep;
     HWND m_ownerHwnd = nullptr;
@@ -58,5 +59,8 @@ private:
     bool m_appBarRegistered = false;
     bool m_hiddenByUs = false;
     bool m_fullscreenPaused = false;
+    bool m_guardVisible = false;
+    RECT m_guardRect{};
+    HWND m_guardInsertAfter = nullptr;
     UINT m_taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 };

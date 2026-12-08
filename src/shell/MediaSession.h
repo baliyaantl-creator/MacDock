@@ -2,10 +2,12 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "shell/IconExtractor.h"
@@ -40,7 +42,7 @@ public:
     MediaSession();
     ~MediaSession();
 
-    void RequestRefresh();
+    void RequestRefresh(bool force = false);
     MediaSnapshot Snapshot() const;
 
     void TogglePlayPause();
@@ -57,6 +59,12 @@ public:
                             std::wstring& outNext);
 
 private:
+    enum class MediaCommand {
+        TogglePlayPause,
+        NextTrack,
+        PrevTrack,
+    };
+
     struct SharedState {
         mutable std::mutex mutex;
         MediaSnapshot snapshot;
@@ -65,14 +73,34 @@ private:
         std::vector<LyricLine> lyrics;
         std::chrono::steady_clock::time_point posAnchor{};
         double anchorPosSec = 0.0;
-        std::atomic<bool> refreshing{false};
-        std::atomic<bool> fetchingLyrics{false};
+
+        // 常驻 MTA 工作线程同步状态（避免轮询反复 detach 线程与 init/uninit MTA 引发 COM/NPSM 风暴）
+        std::mutex wakeMutex;
+        std::condition_variable wakeCv;
+        bool needSessionRescan = true;
+        bool needPlaybackRefresh = true;
+        bool needPropsRefresh = true;
+        bool needTimelineRefresh = true;
+        bool forceRefresh = false;
+        std::vector<MediaCommand> pendingCommands;
         std::atomic<bool> shuttingDown{false};
+
+        // 独立歌词 HTTP 抓取线程同步状态（不阻塞 SMTC 事件响应）
+        std::mutex lyricMutex;
+        std::condition_variable lyricCv;
+        bool hasPendingLyricJob = false;
+        std::wstring pendingLyricTrackKey;
+        std::wstring pendingLyricTitle;
+        std::wstring pendingLyricArtist;
     };
 
-    static void RefreshWorker(const std::shared_ptr<SharedState>& state);
-    static void FetchLyricsWorker(const std::shared_ptr<SharedState>& state, std::wstring trackKey,
-                                  std::wstring title, std::wstring artist);
+    void EnsureWorkersStarted();
+    void EnqueueCommand(MediaCommand cmd);
+    static void SmtcWorkerLoop(const std::shared_ptr<SharedState>& state);
+    static void LyricsWorkerLoop(const std::shared_ptr<SharedState>& state);
 
     std::shared_ptr<SharedState> m_state;
+    std::mutex m_workerStartMutex;
+    std::thread m_smtcWorker;
+    std::thread m_lyricsWorker;
 };

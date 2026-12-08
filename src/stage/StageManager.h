@@ -63,7 +63,7 @@ private:
 
     void CaptureLiveStageSnapshots();
     void NudgeActiveStageWindowsAwayFromStrip();
-    void RebuildCards();
+    void RebuildCards(bool force = false);
     void ApplyStageVisibility();
     void Redraw();
     void UpdateStripPlacement();
@@ -80,6 +80,7 @@ private:
     wuc::CompositionDrawingSurface m_surface{nullptr};
     winrt::com_ptr<IDWriteTextFormat> m_badgeFmt;
     winrt::com_ptr<IDWriteTextFormat> m_tipFmt;
+    float m_fmtDpiScale = 0.0f;
 
     bool m_enabled = false;
     bool m_autoHide = true;
@@ -104,6 +105,8 @@ private:
     std::unordered_set<HWND> m_minimizedByUs;
     std::unordered_map<HWND, ULONGLONG> m_recentlyMinimizedByStageMs;
     ULONGLONG m_lastCaptureMs = 0;
+    uint64_t m_snapshotRevision = 0;
+    std::wstring m_lastCardsSig;
     ULONGLONG m_activationGraceUntilMs = 0;
     std::wstring m_pendingActiveKey;
 };

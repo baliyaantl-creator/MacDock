@@ -59,8 +59,10 @@ private:
 
     HWND m_notifyHwnd = nullptr;
     UINT m_notifyMsg = 0;
-    HWINEVENTHOOK m_hookSystem = nullptr;
-    HWINEVENTHOOK m_hookObject = nullptr;
+    HWINEVENTHOOK m_hookForeground = nullptr;
+    HWINEVENTHOOK m_hookMinimize = nullptr;
+    HWINEVENTHOOK m_hookObjectLifecycle = nullptr;
+    HWINEVENTHOOK m_hookNameChange = nullptr;
     HWINEVENTHOOK m_hookCloak = nullptr;
     std::atomic<bool> m_dirtyPosted{false};
     std::atomic<HWND> m_lastMinimizedHwnd{nullptr};

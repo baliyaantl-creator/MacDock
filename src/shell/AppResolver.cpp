@@ -80,19 +80,41 @@ bool AppResolver::ResolveAppExecAlias(const std::wstring& path, std::wstring& ou
 
 std::wstring AppResolver::FriendlyNameForPath(const std::wstring& path) {
     const std::wstring expanded = Str::ExpandEnv(path);
+    if (expanded.empty()) return {};
+
+    std::wstring cacheKey = expanded;
+    CharLowerBuffW(cacheKey.data(), static_cast<DWORD>(cacheKey.size()));
+
+    static std::mutex s_nameCacheMutex;
+    static std::unordered_map<std::wstring, std::wstring> s_nameCache;
+    {
+        std::lock_guard<std::mutex> lock(s_nameCacheMutex);
+        if (auto it = s_nameCache.find(cacheKey); it != s_nameCache.end()) {
+            return it->second;
+        }
+    }
+
+    std::wstring resolved;
     SHFILEINFOW sfi{};
     if (SHGetFileInfoW(expanded.c_str(), 0, &sfi, sizeof(sfi), SHGFI_DISPLAYNAME) &&
         sfi.szDisplayName[0] != L'\0') {
-        std::wstring name = sfi.szDisplayName;
-        if (name.size() > 4 && _wcsicmp(name.c_str() + name.size() - 4, L".exe") == 0) {
-            name.resize(name.size() - 4);
-        } else if (name.size() > 4 && _wcsicmp(name.c_str() + name.size() - 4, L".lnk") == 0) {
-            name.resize(name.size() - 4);
+        resolved = sfi.szDisplayName;
+        if (resolved.size() > 4 && _wcsicmp(resolved.c_str() + resolved.size() - 4, L".exe") == 0) {
+            resolved.resize(resolved.size() - 4);
+        } else if (resolved.size() > 4 && _wcsicmp(resolved.c_str() + resolved.size() - 4, L".lnk") == 0) {
+            resolved.resize(resolved.size() - 4);
         }
-        return name;
+    } else {
+        const std::filesystem::path p(expanded);
+        resolved = p.stem().wstring();
     }
-    const std::filesystem::path p(expanded);
-    return p.stem().wstring();
+
+    if (!resolved.empty()) {
+        std::lock_guard<std::mutex> lock(s_nameCacheMutex);
+        if (s_nameCache.size() > 512) s_nameCache.clear();
+        s_nameCache.emplace(std::move(cacheKey), resolved);
+    }
+    return resolved;
 }
 
 ResolvedAppIdentity AppResolver::ResolveConfigTarget(const std::wstring& target,

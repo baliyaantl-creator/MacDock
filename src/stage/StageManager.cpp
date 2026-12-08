@@ -295,7 +295,7 @@ void StageManager::Configure(bool enabled, bool autoHide, int maxGroups, HMONITO
             ApplyStageVisibility();
         }
     }
-    RebuildCards();
+    RebuildCards(true);
     if (!wasEnabled) NudgeActiveStageWindowsAwayFromStrip();
     CheckAutoHide();
 }
@@ -327,26 +327,37 @@ void StageManager::RestoreAllManagedWindows() {
 
 void StageManager::CaptureLiveStageSnapshots() {
     if (!m_enabled) return;
+    // 台前调度条自动隐藏时跳过周期性截图；窗口被收拢前 ApplyStageVisibility 仍会补采首帧缩略图
+    if (m_stripHiddenByAutoHide && !m_pointerOverStrip) return;
+
     const ULONGLONG now = GetTickCount64();
-    const bool allowBatchRefresh = (now - m_lastCaptureMs >= 1400);
+    const bool allowBatchRefresh = (now - m_lastCaptureMs >= 3000);
     if (allowBatchRefresh) m_lastCaptureMs = now;
 
+    bool updated = false;
     for (const auto& app : m_apps) {
         for (const auto& w : app.windows) {
             if (!w.hwnd || !IsWindow(w.hwnd) || IsIconic(w.hwnd) || !IsWindowVisible(w.hwnd)) continue;
             const bool missing = (m_liveWindowSnapshots.find(w.hwnd) == m_liveWindowSnapshots.end());
-            if (!missing && !allowBatchRefresh && !w.foreground) continue;
+            if (!missing && !allowBatchRefresh) continue;
+            if (!missing && !w.foreground) continue;
             // 仅对首次缺少缩略图的非前台窗口使用 PrintWindow，避免常规更新卡死主线程
             IconBitmap cap = CaptureWindowThumb(w.hwnd, missing);
             if (!cap.Empty()) {
                 m_liveWindowSnapshots[w.hwnd] = std::move(cap);
+                updated = true;
             }
         }
     }
     for (auto it = m_liveWindowSnapshots.begin(); it != m_liveWindowSnapshots.end();) {
-        if (!IsWindow(it->first)) it = m_liveWindowSnapshots.erase(it);
-        else ++it;
+        if (!IsWindow(it->first)) {
+            it = m_liveWindowSnapshots.erase(it);
+            updated = true;
+        } else {
+            ++it;
+        }
     }
+    if (updated) ++m_snapshotRevision;
 }
 
 void StageManager::NudgeActiveStageWindowsAwayFromStrip() {
@@ -475,7 +486,10 @@ void StageManager::ApplyStageVisibility() {
             if (!IsIconic(w.hwnd) && IsWindowVisible(w.hwnd)) {
                 if (m_liveWindowSnapshots.find(w.hwnd) == m_liveWindowSnapshots.end()) {
                     IconBitmap cap = CaptureWindowThumb(w.hwnd, true);
-                    if (!cap.Empty()) m_liveWindowSnapshots[w.hwnd] = std::move(cap);
+                    if (!cap.Empty()) {
+                        m_liveWindowSnapshots[w.hwnd] = std::move(cap);
+                        ++m_snapshotRevision;
+                    }
                 }
                 m_recentlyMinimizedByStageMs[w.hwnd] = now;
                 ShowWindowAsync(w.hwnd, SW_MINIMIZE);
@@ -495,18 +509,51 @@ void StageManager::ApplyStageVisibility() {
     SyncGlobalHiddenSet(m_minimizedByUs);
 }
 
-void StageManager::RebuildCards() {
-    m_cards.clear();
-    m_hoverIndex = -1;
-
-    if (!m_enabled || !m_stripHwnd || !m_host || !m_gfx) return;
+void StageManager::RebuildCards(bool force) {
+    if (!m_enabled || !m_stripHwnd || !m_host || !m_gfx) {
+        m_cards.clear();
+        m_hoverIndex = -1;
+        m_lastCardsSig.clear();
+        return;
+    }
 
     const auto inactiveKeys = m_logic.InactiveGroups(m_maxGroups);
     if (inactiveKeys.empty()) {
-        ShowWindow(m_stripHwnd, SW_HIDE);
-        if (m_triggerHwnd) ShowWindow(m_triggerHwnd, SW_HIDE);
+        m_cards.clear();
+        m_hoverIndex = -1;
+        m_lastCardsSig.clear();
+        if (IsWindowVisible(m_stripHwnd)) ShowWindow(m_stripHwnd, SW_HIDE);
+        if (m_triggerHwnd && IsWindowVisible(m_triggerHwnd)) ShowWindow(m_triggerHwnd, SW_HIDE);
         return;
     }
+
+    std::wstring sig;
+    sig.reserve(256);
+    sig += std::to_wstring(m_snapshotRevision);
+    sig.push_back(L'|');
+    sig += std::to_wstring(static_cast<int>(std::lround(m_dpiScale * 100.0f)));
+    sig.push_back(L'|');
+    sig.push_back(m_menuBarVisible ? L'1' : L'0');
+    sig.push_back(m_useMacIcons ? L'1' : L'0');
+    for (const auto& key : inactiveKeys) {
+        auto it = std::find_if(m_apps.begin(), m_apps.end(),
+                               [&](const TrackedApp& a) { return a.key == key; });
+        if (it == m_apps.end() || it->windows.empty()) continue;
+        sig.push_back(L'#');
+        sig += it->key;
+        for (const auto& w : it->windows) {
+            if (w.hwnd && IsWindow(w.hwnd)) {
+                sig.push_back(L',');
+                sig += std::to_wstring(reinterpret_cast<uintptr_t>(w.hwnd));
+            }
+        }
+    }
+    if (!force && sig == m_lastCardsSig && !m_cards.empty()) {
+        return;
+    }
+    m_lastCardsSig = std::move(sig);
+    m_cards.clear();
+    m_hoverIndex = -1;
 
     constexpr float kLeftPad = 14.0f;
     constexpr float kTopPad = 10.0f;
@@ -582,7 +629,9 @@ void StageManager::RebuildCards() {
         m_surface.Resize({m_winW, m_winH});
     }
 
-    if (m_gfx->DWriteFactory()) {
+    if (m_gfx->DWriteFactory() &&
+        (!m_badgeFmt || !m_tipFmt || std::fabs(m_fmtDpiScale - m_dpiScale) > 0.01f)) {
+        m_fmtDpiScale = m_dpiScale;
         m_badgeFmt = nullptr;
         m_tipFmt = nullptr;
         m_gfx->DWriteFactory()->CreateTextFormat(L"Microsoft YaHei UI", nullptr, DWRITE_FONT_WEIGHT_BOLD,
@@ -793,6 +842,8 @@ LRESULT StageManager::HandleTriggerMessage(HWND, UINT msg, WPARAM, LPARAM) {
     if (msg == WM_MOUSEMOVE && m_stripHiddenByAutoHide) {
         m_pointerOverStrip = true;
         m_stripHiddenByAutoHide = false;
+        CaptureLiveStageSnapshots();
+        RebuildCards(false);
         UpdateStripPlacement();
         return 0;
     }

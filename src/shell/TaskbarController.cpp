@@ -193,6 +193,7 @@ void TaskbarController::RestoreAll() {
 void TaskbarController::HandleTaskbarCreated() {
     LOG(L"TaskbarController: Explorer restarted, reapplying mode %d", static_cast<int>(m_mode));
     if (m_mode == TaskbarMode::Hide) {
+        UninstallWatchdog();
         SetSystemTaskbarsVisible(false);
         InstallWatchdog();
         UpdateEdgeGuard();
@@ -214,16 +215,27 @@ void TaskbarController::SetSystemTaskbarsVisible(bool visible) {
 }
 
 void TaskbarController::InstallWatchdog() {
-    if (m_watchdogHook) return;
+    if (m_watchdogShowHook || m_watchdogLocHook) return;
     constexpr DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-    m_watchdogHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
-                                     &TaskbarController::TaskbarWatchdogProc, 0, 0, flags);
+    DWORD explorerPid = 0;
+    if (HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+        GetWindowThreadProcessId(primary, &explorerPid);
+    }
+    // 仅订阅 Explorer 进程的 SHOW 与 LOCATIONCHANGE，避免接收全系统所有应用的移动/重排/焦点事件
+    m_watchdogShowHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr,
+                                         &TaskbarController::TaskbarWatchdogProc, explorerPid, 0, flags);
+    m_watchdogLocHook = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+                                        &TaskbarController::TaskbarWatchdogProc, explorerPid, 0, flags);
 }
 
 void TaskbarController::UninstallWatchdog() {
-    if (m_watchdogHook) {
-        UnhookWinEvent(m_watchdogHook);
-        m_watchdogHook = nullptr;
+    if (m_watchdogShowHook) {
+        UnhookWinEvent(m_watchdogShowHook);
+        m_watchdogShowHook = nullptr;
+    }
+    if (m_watchdogLocHook) {
+        UnhookWinEvent(m_watchdogLocHook);
+        m_watchdogLocHook = nullptr;
     }
 }
 
@@ -248,7 +260,10 @@ LRESULT CALLBACK TaskbarController::GuardWndProc(HWND hwnd, UINT msg, WPARAM wPa
 void TaskbarController::UpdateEdgeGuard() {
     if (!m_guardHwnd) return;
     if (!m_hiddenByUs || m_fullscreenPaused) {
-        ShowWindow(m_guardHwnd, SW_HIDE);
+        if (m_guardVisible || IsWindowVisible(m_guardHwnd)) {
+            ShowWindow(m_guardHwnd, SW_HIDE);
+        }
+        m_guardVisible = false;
         return;
     }
 
@@ -259,9 +274,20 @@ void TaskbarController::UpdateEdgeGuard() {
 
     const int width = std::max(320, static_cast<int>(mi.rcMonitor.right - mi.rcMonitor.left));
     constexpr int kGuardHeight = 3;
+    const RECT desired{mi.rcMonitor.left, mi.rcMonitor.bottom - kGuardHeight, mi.rcMonitor.left + width,
+                       mi.rcMonitor.bottom};
     const HWND insertAfter = (m_dockInputHwnd && IsWindow(m_dockInputHwnd)) ? m_dockInputHwnd : HWND_TOPMOST;
-    SetWindowPos(m_guardHwnd, insertAfter, mi.rcMonitor.left, mi.rcMonitor.bottom - kGuardHeight, width,
-                 kGuardHeight, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+    if (m_guardVisible && IsWindowVisible(m_guardHwnd) && EqualRect(&m_guardRect, &desired) &&
+        m_guardInsertAfter == insertAfter) {
+        return;
+    }
+
+    m_guardVisible = true;
+    m_guardRect = desired;
+    m_guardInsertAfter = insertAfter;
+    SetWindowPos(m_guardHwnd, insertAfter, desired.left, desired.top, width, kGuardHeight,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
 void TaskbarController::RegisterAppBar() {
