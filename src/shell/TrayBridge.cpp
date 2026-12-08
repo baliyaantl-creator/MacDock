@@ -580,6 +580,97 @@ bool NativeButtonMatchesApp(const NativeTrayButton& button, const BackgroundTray
     return false;
 }
 
+bool IsSafeActivatableMainWindow(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return false;
+    const bool visible = IsWindowVisible(hwnd) != FALSE;
+    const bool iconic = IsIconic(hwnd) != FALSE;
+    // 绝不从外部强行 ShowWindow 隐藏到托盘的窗口（!visible && !iconic），否则容易绕过
+    // Electron/Qt/DirectUI 的托盘恢复流程或拉起内部隐藏辅助窗口，导致目标应用无响应。
+    if (!visible && !iconic) return false;
+    if (GetWindow(hwnd, GW_OWNER) != nullptr) return false;
+    const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) != 0) return false;
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_DISABLED) != 0) return false;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+    wchar_t title[128]{};
+    InternalGetWindowText(hwnd, title, ARRAYSIZE(title));
+    if (!title[0]) return false;
+    if (!iconic) {
+        RECT rc{};
+        if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 60 || (rc.bottom - rc.top) < 40) {
+            return false;
+        }
+    }
+    return true;
+}
+
+HWND FindLiveVisibleWindowForApp(const BackgroundTrayApp& app) {
+    std::unordered_set<DWORD> pids;
+    if (app.pid != 0) pids.insert(app.pid);
+
+    const std::wstring wantPath = AppResolver::NormalizeLower(app.exePath);
+    const std::wstring wantName =
+        wantPath.empty() ? L""
+                         : AppResolver::NormalizeLower(std::filesystem::path(app.exePath).filename().wstring());
+    if (!wantPath.empty() || !wantName.empty()) {
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snap != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W pe{};
+            pe.dwSize = sizeof(pe);
+            if (Process32FirstW(snap, &pe)) {
+                do {
+                    if (pe.th32ProcessID <= 4) continue;
+                    const std::wstring procName = AppResolver::NormalizeLower(pe.szExeFile);
+                    if (!wantName.empty() && procName != wantName) continue;
+                    if (!wantPath.empty()) {
+                        std::wstring fullPath;
+                        if (HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
+                            wchar_t buf[MAX_PATH * 2]{};
+                            DWORD sz = ARRAYSIZE(buf);
+                            if (QueryFullProcessImageNameW(hp, 0, buf, &sz)) fullPath = buf;
+                            CloseHandle(hp);
+                        }
+                        if (!fullPath.empty() && AppResolver::NormalizeLower(fullPath) != wantPath) continue;
+                    }
+                    pids.insert(pe.th32ProcessID);
+                } while (Process32NextW(snap, &pe));
+            }
+            CloseHandle(snap);
+        }
+    }
+
+    if (pids.empty()) return nullptr;
+
+    struct SearchCtx {
+        const std::unordered_set<DWORD>* pids = nullptr;
+        HWND bestVisible = nullptr;
+        HWND bestIconic = nullptr;
+    } ctx{&pids, nullptr, nullptr};
+
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<SearchCtx*>(lp);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid == 0 || c->pids->find(pid) == c->pids->end()) return TRUE;
+            if (!IsSafeActivatableMainWindow(hwnd)) return TRUE;
+            if (IsIconic(hwnd)) {
+                if (!c->bestIconic) c->bestIconic = hwnd;
+            } else {
+                c->bestVisible = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+
+    return ctx.bestVisible ? ctx.bestVisible : ctx.bestIconic;
+}
+
 }  // namespace
 
 IconBitmap TrayBridge::MakeMonochromeMenuIcon(const IconBitmap& src, bool pureWhite) {
@@ -677,13 +768,14 @@ IconBitmap TrayBridge::MakeMonochromeMenuIcon(const IconBitmap& src, bool pureWh
 }
 
 std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCount) {
-    // 1. 采集当前系统全部存活进程快照（pathLower -> (pid, realExePath)）
+    // 1. 采集当前系统全部存活进程快照（记录同一可执行文件的全部 PID，适配多进程应用如微信/QQ/Electron）
     struct ProcInfo {
         DWORD pid = 0;
+        std::vector<DWORD> allPids;
         std::wstring exePath;
     };
     std::unordered_map<std::wstring, ProcInfo> runningByPath;
-    std::unordered_map<std::wstring, ProcInfo> runningByName;
+    std::unordered_map<std::wstring, ProcInfo*> runningByName;
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap != INVALID_HANDLE_VALUE) {
@@ -709,30 +801,30 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
                         pathLower.find(L"\\windows\\immersivecontrolpanel\\") != std::wstring::npos) {
                         continue;
                     }
-                    runningByPath.emplace(pathLower, ProcInfo{pe.th32ProcessID, fullPath});
-                    runningByName.emplace(nameLower, ProcInfo{pe.th32ProcessID, fullPath});
+                    auto& info = runningByPath[pathLower];
+                    if (info.pid == 0) {
+                        info.pid = pe.th32ProcessID;
+                        info.exePath = fullPath;
+                    }
+                    info.allPids.push_back(pe.th32ProcessID);
+                    runningByName.emplace(nameLower, &info);
                 }
             } while (Process32NextW(snap, &pe));
         }
         CloseHandle(snap);
     }
 
-    // 2. 采集每个 PID 对应的顶层窗口（可见或隐藏主窗口），用于点击时瞬间唤起
+    // 2. 仅采集各 PID 当前真实可见或最小化的主窗口（不再记录隐藏内部窗口，避免误强显导致目标软件卡死）
     std::unordered_map<DWORD, HWND> pidToMainHwnd;
     EnumWindows(
         [](HWND hwnd, LPARAM lp) -> BOOL {
             auto* map = reinterpret_cast<std::unordered_map<DWORD, HWND>*>(lp);
-            if (GetWindow(hwnd, GW_OWNER) != nullptr) return TRUE;
-            const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            if ((ex & WS_EX_TOOLWINDOW) != 0) return TRUE;
-            wchar_t title[128]{};
-            InternalGetWindowText(hwnd, title, ARRAYSIZE(title));
-            if (!title[0]) return TRUE;
+            if (!IsSafeActivatableMainWindow(hwnd)) return TRUE;
             DWORD pid = 0;
             GetWindowThreadProcessId(hwnd, &pid);
             if (pid == 0) return TRUE;
             auto it = map->find(pid);
-            if (it == map->end() || (!IsWindowVisible(it->second) && IsWindowVisible(hwnd))) {
+            if (it == map->end() || (IsIconic(it->second) && !IsIconic(hwnd))) {
                 (*map)[pid] = hwnd;
             }
             return TRUE;
@@ -756,7 +848,7 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
         if (auto itPath = runningByPath.find(normLower); itPath != runningByPath.end()) {
             piPtr = &itPath->second;
         } else if (auto itName = runningByName.find(fileNameLower); itName != runningByName.end()) {
-            piPtr = &itName->second;
+            piPtr = itName->second;
         }
         if (!piPtr) continue;
 
@@ -770,8 +862,12 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
         app.tooltip = registered.tooltip;
         app.pinKey = ComputeTrayPinKey(pi.exePath);
         app.name = CleanTrayFriendlyName(pi.exePath, registered.tooltip);
-        if (auto hwIt = pidToMainHwnd.find(pi.pid); hwIt != pidToMainHwnd.end()) {
-            app.mainHwnd = hwIt->second;
+        for (DWORD p : pi.allPids) {
+            if (auto hwIt = pidToMainHwnd.find(p); hwIt != pidToMainHwnd.end()) {
+                app.mainHwnd = hwIt->second;
+                app.pid = p;
+                if (!IsIconic(app.mainHwnd)) break;
+            }
         }
 
         {
@@ -799,31 +895,32 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
 }
 
 bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
-    // 1. 若已有可见或最小化主窗口，直接置顶恢复
-    if (app.mainHwnd && IsWindow(app.mainHwnd)) {
-        if (IsWindowVisible(app.mainHwnd) || IsIconic(app.mainHwnd)) {
-            return Launcher::ActivateWindow(app.mainHwnd);
-        }
+    // 1. 优先实时查找该应用所有存活 PID 下已可见或最小化的真实主窗口，直接安全激活
+    HWND liveHwnd = FindLiveVisibleWindowForApp(app);
+    if (!liveHwnd && IsSafeActivatableMainWindow(app.mainHwnd)) {
+        liveHwnd = app.mainHwnd;
+    }
+    if (liveHwnd) {
+        LOG(L"TrayBridge: activate visible/iconic app=%s hwnd=%p", app.name.c_str(), liveHwnd);
+        return Launcher::ActivateWindow(liveHwnd);
     }
 
-    // 2. 尝试通过 UIA 触发系统托盘按钮（当原生托盘未被隐藏或支持后台 Invoke 时）
+    // 2. 应用已隐藏到托盘（无可见/最小化窗口）：尝试通过 UIA 走 Explorer 原生托盘触发
     if (!app.tooltip.empty() && InvokeTrayIcon(app.tooltip)) {
+        LOG(L"TrayBridge: activate via UIA tooltip app=%s", app.name.c_str());
         return true;
     }
     if (!app.name.empty() && InvokeTrayIcon(app.name)) {
+        LOG(L"TrayBridge: activate via UIA name app=%s", app.name.c_str());
         return true;
     }
 
-    // 3. 若该 PID 拥有隐藏的有标题主窗口（典型托盘最小化到后台模式），唤醒显示并置顶
-    if (app.mainHwnd && IsWindow(app.mainHwnd)) {
-        ShowWindowAsync(app.mainHwnd, SW_RESTORE);
-        ShowWindowAsync(app.mainHwnd, SW_SHOW);
-        return Launcher::ActivateWindow(app.mainHwnd);
-    }
-
-    // 4. 重新拉起单实例可执行文件（如 WorkBuddy / KeyBuddy / 微信 / Clash Verge 会自动唤醒主界面）
-    //    放到后台线程执行，避免单实例启动/唤醒慢时冻结托盘抽屉。
+    // 3. 切勿对隐藏（SW_HIDE）窗口从外部强行调用 ShowWindowAsync(SW_RESTORE/SW_SHOW)！
+    //    那样会绕过 Electron/Qt/DirectUI 应用自身的托盘恢复与渲染管线重建（或误显示隐藏辅助窗口），
+    //    概率造成目标应用无响应卡死。改走官方单实例唤起通道（后台异步 ShellExecuteEx）。
     if (!app.exePath.empty()) {
+        LOG(L"TrayBridge: activate via single-instance launch app=%s exe=%s", app.name.c_str(),
+            app.exePath.c_str());
         Launcher::LaunchAsync(app.exePath);
         return true;
     }
@@ -909,7 +1006,10 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
     HWND toggleButton = nullptr;
     if (!wasVisible) {
         toggleButton = FindOverflowToggleButton();
-        if (!toggleButton || !overflowHost) return false;
+        if (!toggleButton || !overflowHost) {
+            busyUntil.store(0, std::memory_order_relaxed);
+            return false;
+        }
         SendMessageW(toggleButton, BM_CLICK, 0, 0);
         openedByUs = true;
 
@@ -968,6 +1068,7 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
         }
         SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
                      originalRect.left, originalRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        busyUntil.store(0, std::memory_order_relaxed);
         return false;
     }
     host = matchHost;
@@ -1119,6 +1220,7 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
         }
         SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
                      originalRect.left, originalRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        busyUntil.store(0, std::memory_order_relaxed);
         return false;
     }
     return true;

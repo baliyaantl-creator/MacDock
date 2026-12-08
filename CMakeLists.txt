@@ -69,6 +69,6 @@ target_compile_definitions(LayoutTests PRIVATE
     _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A00000B)
 target_compile_options(LayoutTests PRIVATE /W4 /permissive- /utf-8 /bigobj /EHsc /wd4100)
 target_link_libraries(LayoutTests PRIVATE
-    d2d1 dwrite gdi32 shlwapi propsys
+    d2d1 dwrite dwmapi gdi32 shlwapi propsys
     ole32 oleaut32 shell32 uuid advapi32 user32 windowscodecs winhttp wininet powrprof dxva2 windowsapp)
 add_test(NAME LayoutTests COMMAND LayoutTests)

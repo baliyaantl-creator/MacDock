@@ -165,25 +165,9 @@ void RestoreWindowPreservingState(HWND hwnd) {
         hwnd, placementMax ? 1 : 0, styleMax ? 1 : 0, wp.flags, wp.showCmd,
         wasMaximized ? L"MAXIMIZE" : L"RESTORE");
 
-    if (wasMaximized) {
-        // 先用系统原生恢复命令（任务栏点击恢复走的就是这条路），
-        // 它对“最大化后最小化”的窗口会恢复到最大化状态。
-        PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
-        // 再直接修改 WINDOWPLACEMENT 的 showCmd 强制最大化；有些应用会忽略单独一次
-        // SW_SHOWMAXIMIZED，SetWindowPlacement 通常能覆盖其自身的窗口状态恢复逻辑。
-        if (placementOk) {
-            WINDOWPLACEMENT force = wp;
-            force.showCmd = SW_SHOWMAXIMIZED;
-            force.flags &= ~WPF_RESTORETOMAXIMIZED;
-            SetWindowPlacement(hwnd, &force);
-        }
-        ShowWindowAsync(hwnd, SW_SHOWMAXIMIZED);
-        ShowWindowAsync(hwnd, SW_MAXIMIZE);
-    } else {
-        // 普通最小化也走原生恢复命令，然后兜底 SW_RESTORE。
-        PostMessageW(hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
-        ShowWindowAsync(hwnd, SW_RESTORE);
-    }
+    // 使用单次异步 ShowWindowAsync 恢复窗口，避免同时堆叠 SC_RESTORE + 同步 SetWindowPlacement +
+    // 多次 ShowWindowAsync 造成跨进程窗口状态竞争或 UI 线程短暂卡死；120ms 后再按需补一次最大化。
+    ShowWindowAsync(hwnd, wasMaximized ? SW_SHOWMAXIMIZED : SW_RESTORE);
 
     // 个别应用会在恢复后立刻把自己的状态改回普通大小；延迟检查并补一次最大化。
     try {
@@ -271,7 +255,9 @@ bool Launcher::ActivateWindow(HWND hwnd) {
     if (switchToThisWindow) {
         switchToThisWindow(hwnd, TRUE);
     }
-    BringWindowToTop(hwnd);
+    if (GetForegroundWindow() != hwnd) {
+        BringWindowToTop(hwnd);
+    }
     return GetForegroundWindow() == hwnd;
 }
 

@@ -71,19 +71,24 @@ IconBitmap CaptureWindowThumb(HWND hwnd, bool allowPrintWindow) {
     }
 
     if (!ok && allowPrintWindow) {
-        HDC hdcSrc = CreateCompatibleDC(scr);
-        HBITMAP hbmSrc = CreateCompatibleBitmap(scr, srcW, srcH);
-        if (hdcSrc && hbmSrc) {
-            HGDIOBJ oldS = SelectObject(hdcSrc, hbmSrc);
-            ok = PrintWindow(hwnd, hdcSrc, PW_RENDERFULLCONTENT);
-            if (!ok) ok = PrintWindow(hwnd, hdcSrc, 0);
-            if (ok) {
-                StretchBlt(hdcDst, 0, 0, dstW, dstH, hdcSrc, 0, 0, srcW, srcH, SRCCOPY);
+        // 避免向刚从托盘唤醒、正在初始化渲染表面或已卡顿的窗口同步发送 PrintWindow 引发死锁
+        DWORD_PTR probeRes = 0;
+        if (!IsHungAppWindow(hwnd) &&
+            SendMessageTimeoutW(hwnd, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 120, &probeRes)) {
+            HDC hdcSrc = CreateCompatibleDC(scr);
+            HBITMAP hbmSrc = CreateCompatibleBitmap(scr, srcW, srcH);
+            if (hdcSrc && hbmSrc) {
+                HGDIOBJ oldS = SelectObject(hdcSrc, hbmSrc);
+                ok = PrintWindow(hwnd, hdcSrc, PW_RENDERFULLCONTENT);
+                if (!ok) ok = PrintWindow(hwnd, hdcSrc, 0);
+                if (ok) {
+                    StretchBlt(hdcDst, 0, 0, dstW, dstH, hdcSrc, 0, 0, srcW, srcH, SRCCOPY);
+                }
+                SelectObject(hdcSrc, oldS);
             }
-            SelectObject(hdcSrc, oldS);
+            if (hbmSrc) DeleteObject(hbmSrc);
+            if (hdcSrc) DeleteDC(hdcSrc);
         }
-        if (hbmSrc) DeleteObject(hbmSrc);
-        if (hdcSrc) DeleteDC(hdcSrc);
     }
 
     IconBitmap out;
