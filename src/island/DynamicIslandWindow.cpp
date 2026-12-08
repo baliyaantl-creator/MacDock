@@ -69,9 +69,10 @@ void DynamicIslandWindow::Configure(bool enabled, const std::wstring& style, boo
 
     if (!m_hwnd) return;
     if (!m_enabled) {
-        KillTimer(m_hwnd, kTimerIslandAnim);
+        StopAnimTimer();
         KillTimer(m_hwnd, kTimerIslandIdle);
         m_showingNotif = false;
+        m_winShown = false;
         ShowWindow(m_hwnd, SW_HIDE);
         m_surface = nullptr;
         if (m_canvas) m_canvas.Brush(nullptr);
@@ -132,10 +133,27 @@ void DynamicIslandWindow::Configure(bool enabled, const std::wstring& style, boo
     m_curTop.Snap(ttop);
     m_curRadius.Snap(trad);
 
+    m_winShown = false;
+    m_lastStepMs = GetTickCount64();
     StepPhysics(0.0f);
     Redraw();
     SetTimer(m_hwnd, kTimerIslandIdle, 400, nullptr);
-    SetTimer(m_hwnd, kTimerIslandAnim, 16, nullptr);
+    EnsureAnimTimer(16);
+}
+
+void DynamicIslandWindow::EnsureAnimTimer(UINT intervalMs) {
+    if (!m_hwnd) return;
+    if (m_animTimerMs == intervalMs) return;
+    m_animTimerMs = intervalMs;
+    m_lastStepMs = GetTickCount64();
+    SetTimer(m_hwnd, kTimerIslandAnim, intervalMs, nullptr);
+}
+
+void DynamicIslandWindow::StopAnimTimer() {
+    if (m_hwnd && m_animTimerMs != 0) {
+        KillTimer(m_hwnd, kTimerIslandAnim);
+    }
+    m_animTimerMs = 0;
 }
 
 void DynamicIslandWindow::ApplyTheme(const Theme& theme) {
@@ -148,7 +166,7 @@ void DynamicIslandWindow::ShowNotification(const SystemNotificationItem& item) {
     m_notifItem = item;
     m_showingNotif = true;
     m_notifRemainSec = 4.6f;
-    SetTimer(m_hwnd, kTimerIslandAnim, 16, nullptr);
+    EnsureAnimTimer(16);
 }
 
 void DynamicIslandWindow::RefreshMedia() {
@@ -158,8 +176,12 @@ void DynamicIslandWindow::RefreshMedia() {
                          (next.title != m_snap.title) || (next.currentLyric != m_snap.currentLyric) ||
                          (next.artRevision != m_snap.artRevision);
     m_snap = next;
-    if (changed || m_snap.playing || m_showingNotif) {
-        SetTimer(m_hwnd, kTimerIslandAnim, 16, nullptr);
+    if (changed) {
+        EnsureAnimTimer(16);
+    } else if (m_snap.playing && m_animTimerMs == 0) {
+        EnsureAnimTimer(66);
+    } else if (m_showingNotif && m_animTimerMs == 0) {
+        EnsureAnimTimer(120);
     }
 }
 
@@ -226,18 +248,18 @@ void DynamicIslandWindow::StepPhysics(float dt) {
     m_curRadius.target = trad;
 
     const SpringParams sp = SpringParams::FromResponse(0.24f, 0.80f);
-    bool moving = false;
-    moving |= m_curW.Step(dt, sp, 0.08f);
-    moving |= m_curH.Step(dt, sp, 0.08f);
-    moving |= m_curTop.Step(dt, sp, 0.08f);
-    moving |= m_curRadius.Step(dt, sp, 0.08f);
+    bool geomMoving = false;
+    geomMoving |= m_curW.Step(dt, sp, 0.08f);
+    geomMoving |= m_curH.Step(dt, sp, 0.08f);
+    geomMoving |= m_curTop.Step(dt, sp, 0.08f);
+    geomMoving |= m_curRadius.Step(dt, sp, 0.08f);
 
     if (m_snap.playing) {
         m_wavePhase += dt * 7.2f;
-        moving = true;
     }
 
     // 实时同步窗口可点击命中区为当前岛体精确包围盒（预留双侧刘海凹耳与投影余量，绝不裁切右半边！）
+    // 仅在窗口几何变化或首次显示时调用 SetWindowPos，避免音乐播放时 60fps 无效置顶刷屏！
     const float earPadDip = m_notchMode ? 24.0f : 18.0f;
     const int winW = std::min(m_canvasWidthPx,
                               std::max(100, static_cast<int>(std::ceil((m_curW.value + earPadDip * 2.0f) * m_dpiScale))));
@@ -245,17 +267,35 @@ void DynamicIslandWindow::StepPhysics(float dt) {
                               std::max(30, static_cast<int>(std::ceil((m_curH.value + m_curTop.value + 16.0f) * m_dpiScale))));
     const int winX = m_monLeftPx + (m_monWidthPx - winW) / 2;
     const int winY = m_monTopPx;
-    SetWindowPos(m_hwnd, HWND_TOPMOST, winX, winY, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    const bool boundsChanged =
+        !m_winShown || winX != m_lastWinX || winY != m_lastWinY || winW != m_lastWinW || winH != m_lastWinH;
+    if (boundsChanged) {
+        SetWindowPos(m_hwnd, HWND_TOPMOST, winX, winY, winW, winH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        m_lastWinX = winX;
+        m_lastWinY = winY;
+        m_lastWinW = winW;
+        m_lastWinH = winH;
+        m_winShown = true;
 
-    // 保持 Composition 画布精确整数像素居中对齐（零拉伸、零裁切）
-    const float offsetX = std::round(static_cast<float>(winW - m_canvasWidthPx) * 0.5f);
-    m_canvas.Offset({offsetX, 0.0f, 0.0f});
-    m_canvas.Size({static_cast<float>(m_canvasWidthPx), static_cast<float>(m_canvasHeightPx)});
+        // 保持 Composition 画布精确整数像素居中对齐（零拉伸、零裁切）
+        const float offsetX = std::round(static_cast<float>(winW - m_canvasWidthPx) * 0.5f);
+        m_canvas.Offset({offsetX, 0.0f, 0.0f});
+        m_canvas.Size({static_cast<float>(m_canvasWidthPx), static_cast<float>(m_canvasHeightPx)});
+    }
 
-    Redraw();
+    if (geomMoving || boundsChanged || m_snap.playing || dt == 0.0f) {
+        Redraw();
+    }
 
-    if (!moving && !m_showingNotif && !m_snap.playing) {
-        KillTimer(m_hwnd, kTimerIslandAnim);
+    // 动态帧率调节：尺寸形变动画 60fps；仅声波柱跳动降频至 ~15fps；纯通知倒计时降频至 ~8fps。
+    if (geomMoving) {
+        EnsureAnimTimer(16);
+    } else if (m_snap.playing) {
+        EnsureAnimTimer(66);
+    } else if (m_showingNotif) {
+        EnsureAnimTimer(120);
+    } else {
+        StopAnimTimer();
     }
 }
 
@@ -577,7 +617,13 @@ LRESULT DynamicIslandWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
 
         case WM_TIMER:
             if (wParam == kTimerIslandAnim) {
-                StepPhysics(0.016f);
+                const ULONGLONG now = GetTickCount64();
+                const float dt =
+                    (m_lastStepMs == 0)
+                        ? 0.016f
+                        : mathx::Clamp(static_cast<float>(now - m_lastStepMs) / 1000.0f, 0.004f, 0.12f);
+                m_lastStepMs = now;
+                StepPhysics(dt);
             } else if (wParam == kTimerIslandIdle) {
                 RefreshMedia();
             }
@@ -588,7 +634,7 @@ LRESULT DynamicIslandWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&tme);
                 m_pointerInside = true;
-                SetTimer(hwnd, kTimerIslandAnim, 16, nullptr);
+                EnsureAnimTimer(16);
             }
             RECT wr{};
             GetWindowRect(hwnd, &wr);
@@ -607,7 +653,7 @@ LRESULT DynamicIslandWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
         case WM_MOUSELEAVE:
             m_pointerInside = false;
             m_hoverZone = HitZone::None;
-            SetTimer(hwnd, kTimerIslandAnim, 16, nullptr);
+            EnsureAnimTimer(16);
             return 0;
 
         case WM_LBUTTONUP: {
@@ -621,10 +667,10 @@ LRESULT DynamicIslandWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, L
 
             if (hz == HitZone::CloseNotif) {
                 m_showingNotif = false;
-                SetTimer(hwnd, kTimerIslandAnim, 16, nullptr);
+                EnsureAnimTimer(16);
             } else if (m_showingNotif && hz == HitZone::Body) {
                 m_showingNotif = false;
-                SetTimer(hwnd, kTimerIslandAnim, 16, nullptr);
+                EnsureAnimTimer(16);
                 if (m_callbacks.onOpenNotificationCenter) m_callbacks.onOpenNotificationCenter();
             } else if (hz == HitZone::Prev && m_media) {
                 m_media->PrevTrack();

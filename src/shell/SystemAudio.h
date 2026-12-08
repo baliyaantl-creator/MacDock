@@ -29,6 +29,7 @@ public:
     static bool SetVolume(float level);
     static bool SetMute(bool muted);
     static bool AdjustVolume(float delta);
+    static void Shutdown();
 
     // 物理显示器亮度 [0.0, 1.0]（DDC/CI dxva2，部分笔记本/虚拟屏可能返回 false）
     static bool GetBrightness(HMONITOR monitor, float& outLevel);

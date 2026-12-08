@@ -75,6 +75,8 @@ void WindowTrafficLights::Initialize(HINSTANCE hInst, MinimizeCallback onMinimiz
 
 void WindowTrafficLights::Shutdown() {
     SetEnabled(false);
+    m_d2dFactory = nullptr;
+    m_wicFactory = nullptr;
     if (m_leftHwnd) {
         DestroyWindow(m_leftHwnd);
         m_leftHwnd = nullptr;
@@ -94,6 +96,10 @@ void WindowTrafficLights::SetEnabled(bool enabled) {
             UnhookWinEvent(m_hookFg);
             m_hookFg = nullptr;
         }
+        if (m_hookDestroy) {
+            UnhookWinEvent(m_hookDestroy);
+            m_hookDestroy = nullptr;
+        }
         if (m_hookLoc) {
             UnhookWinEvent(m_hookLoc);
             m_hookLoc = nullptr;
@@ -106,7 +112,11 @@ void WindowTrafficLights::SetEnabled(bool enabled) {
     m_hookFg = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
                                &WindowTrafficLights::WinEventProc, 0, 0,
                                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    m_hookLoc = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+    // 仅订阅 DESTROY 与 LOCATIONCHANGE，避免监听 DESTROY..LOCATIONCHANGE 中间的 SHOW/FOCUS/STATECHANGE 风暴
+    m_hookDestroy = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY, nullptr,
+                                    &WindowTrafficLights::WinEventProc, 0, 0,
+                                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    m_hookLoc = SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
                                 &WindowTrafficLights::WinEventProc, 0, 0,
                                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     RefreshForeground();
@@ -222,7 +232,7 @@ void WindowTrafficLights::AttachToWindow(HWND target) {
         m_needsRightMask = true;
     }
 
-    UpdateOverlayPositions();
+    UpdateOverlayPositions(true);
 }
 
 void WindowTrafficLights::HideOverlays() {
@@ -233,7 +243,7 @@ void WindowTrafficLights::HideOverlays() {
     if (m_rightMaskHwnd) ShowWindow(m_rightMaskHwnd, SW_HIDE);
 }
 
-void WindowTrafficLights::UpdateOverlayPositions() {
+void WindowTrafficLights::UpdateOverlayPositions(bool resampleColor) {
     if (!m_enabled || !m_targetHwnd || !IsEligibleAppWindow(m_targetHwnd)) {
         HideOverlays();
         return;
@@ -244,14 +254,16 @@ void WindowTrafficLights::UpdateOverlayPositions() {
         GetWindowRect(m_targetHwnd, &wr);
     }
 
-    // 采样窗口顶部标题栏真实底色，使左上角红黄绿胶囊与右上角 - □ × 遮罩 100% 无缝融入窗口标题栏
-    if (HDC hdc = GetDC(nullptr)) {
-        const int sampleX = std::max(static_cast<int>(wr.left + 90),
-                                     static_cast<int>(wr.right - std::lround(154.0f * m_dpiScale)));
-        const int sampleY = wr.top + static_cast<int>(std::lround(14.0f * m_dpiScale));
-        const COLORREF px = GetPixel(hdc, sampleX, sampleY);
-        if (px != CLR_INVALID) m_sampledTitleBg = px;
-        ReleaseDC(nullptr, hdc);
+    // 仅在切换前台窗口/首次附着时采样标题栏底色，避免窗口拖动期间每帧触发 GetPixel 桌面 GPU 回读
+    if (resampleColor) {
+        if (HDC hdc = GetDC(nullptr)) {
+            const int sampleX = std::max(static_cast<int>(wr.left + 90),
+                                         static_cast<int>(wr.right - std::lround(154.0f * m_dpiScale)));
+            const int sampleY = wr.top + static_cast<int>(std::lround(14.0f * m_dpiScale));
+            const COLORREF px = GetPixel(hdc, sampleX, sampleY);
+            if (px != CLR_INVALID) m_sampledTitleBg = px;
+            ReleaseDC(nullptr, hdc);
+        }
     }
 
     const int leftW = static_cast<int>(std::lround(72.0f * m_dpiScale));
@@ -277,28 +289,37 @@ void WindowTrafficLights::UpdateOverlayPositions() {
 
 void WindowTrafficLights::RenderLeftLayered() {
     if (!m_leftHwnd) return;
+    if (m_leftRendered && m_lastLeftDpi == m_dpiScale && m_lastLeftColor == m_sampledTitleBg &&
+        m_lastLeftHoverGroup == m_hoverGroup && m_lastLeftHoverBtn == m_hoverBtn) {
+        return;
+    }
+
     const int w = std::max(48, static_cast<int>(std::lround(72.0f * m_dpiScale)));
     const int h = std::max(18, static_cast<int>(std::lround(24.0f * m_dpiScale)));
     const float s = m_dpiScale;
 
-    winrt::com_ptr<IWICImagingFactory> wic;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(wic.put())))) {
-        return;
+    if (!m_wicFactory) {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                    IID_PPV_ARGS(m_wicFactory.put())))) {
+            return;
+        }
     }
     winrt::com_ptr<IWICBitmap> wicBmp;
-    if (FAILED(wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand,
-                                 wicBmp.put()))) {
+    if (FAILED(m_wicFactory->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnDemand,
+                                          wicBmp.put()))) {
         return;
     }
-    winrt::com_ptr<ID2D1Factory1> d2d;
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(d2d.put())))) return;
+    if (!m_d2dFactory) {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, IID_PPV_ARGS(m_d2dFactory.put())))) {
+            return;
+        }
+    }
 
     const auto rtProps = D2D1::RenderTargetProperties(
         D2D1_RENDER_TARGET_TYPE_DEFAULT,
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f, 96.0f);
     winrt::com_ptr<ID2D1RenderTarget> rt;
-    if (FAILED(d2d->CreateWicBitmapRenderTarget(wicBmp.get(), rtProps, rt.put()))) return;
+    if (FAILED(m_d2dFactory->CreateWicBitmapRenderTarget(wicBmp.get(), rtProps, rt.put()))) return;
 
     rt->BeginDraw();
     rt->Clear(D2D1::ColorF(0, 0, 0, 0));
@@ -365,6 +386,11 @@ void WindowTrafficLights::RenderLeftLayered() {
         UpdateLayeredWindow(m_leftHwnd, hdcScr, nullptr, &sz, hdcMem, &ptSrc, 0, &bf, ULW_ALPHA);
         SelectObject(hdcMem, old);
         DeleteObject(hbm);
+        m_leftRendered = true;
+        m_lastLeftDpi = m_dpiScale;
+        m_lastLeftColor = m_sampledTitleBg;
+        m_lastLeftHoverGroup = m_hoverGroup;
+        m_lastLeftHoverBtn = m_hoverBtn;
     }
     DeleteDC(hdcMem);
     ReleaseDC(nullptr, hdcScr);
@@ -372,6 +398,9 @@ void WindowTrafficLights::RenderLeftLayered() {
 
 void WindowTrafficLights::RenderRightMaskLayered() {
     if (!m_rightMaskHwnd) return;
+    if (m_rightRendered && m_lastRightDpi == m_dpiScale && m_lastRightColor == m_sampledTitleBg) {
+        return;
+    }
     const int w = std::max(80, static_cast<int>(std::lround(134.0f * m_dpiScale)));
     const int h = std::max(20, static_cast<int>(std::lround(28.0f * m_dpiScale)));
 
@@ -404,6 +433,9 @@ void WindowTrafficLights::RenderRightMaskLayered() {
         UpdateLayeredWindow(m_rightMaskHwnd, hdcScr, nullptr, &sz, hdcMem, &ptSrc, 0, &bf, ULW_ALPHA);
         SelectObject(hdcMem, old);
         DeleteObject(hbm);
+        m_rightRendered = true;
+        m_lastRightDpi = m_dpiScale;
+        m_lastRightColor = m_sampledTitleBg;
     }
     DeleteDC(hdcMem);
     ReleaseDC(nullptr, hdcScr);
@@ -453,7 +485,7 @@ LRESULT WindowTrafficLights::HandleRightMaskMessage(HWND hwnd, UINT msg, WPARAM 
 LRESULT WindowTrafficLights::HandleLeftMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == kTrafficSyncMsg) {
         if (wParam == 1) RefreshForeground();
-        else UpdateOverlayPositions();
+        else UpdateOverlayPositions(false);
         return 0;
     }
 
@@ -462,17 +494,19 @@ LRESULT WindowTrafficLights::HandleLeftMessage(HWND hwnd, UINT msg, WPARAM wPara
             return MA_NOACTIVATE;
 
         case WM_MOUSEMOVE: {
+            bool entered = false;
             if (!m_hoverGroup) {
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&tme);
                 m_hoverGroup = true;
+                entered = true;
             }
             const float dipX = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale;
             int btn = -1;
             if (dipX >= 4.0f && dipX <= 24.0f) btn = 0;
             else if (dipX >= 25.0f && dipX <= 45.0f) btn = 1;
             else if (dipX >= 46.0f && dipX <= 68.0f) btn = 2;
-            if (btn != m_hoverBtn || m_hoverGroup) {
+            if (btn != m_hoverBtn || entered) {
                 m_hoverBtn = btn;
                 RenderLeftLayered();
             }

@@ -509,9 +509,23 @@ void MediaSession::EnsureWorkersStarted() {
 void MediaSession::RequestRefresh(bool force) {
     if (!m_state || m_state->shuttingDown.load()) return;
     EnsureWorkersStarted();
-    if (!force) return;
     {
         std::lock_guard<std::mutex> lock(m_state->wakeMutex);
+        m_state->needSessionRescan = true;
+        m_state->needPlaybackRefresh = true;
+        m_state->needPropsRefresh = true;
+        m_state->needTimelineRefresh = true;
+        if (force) m_state->forceRefresh = true;
+    }
+    m_state->wakeCv.notify_one();
+}
+
+void MediaSession::ResetConnection() {
+    if (!m_state || m_state->shuttingDown.load()) return;
+    EnsureWorkersStarted();
+    {
+        std::lock_guard<std::mutex> lock(m_state->wakeMutex);
+        m_state->needMgrReset = true;
         m_state->needSessionRescan = true;
         m_state->needPlaybackRefresh = true;
         m_state->needPropsRefresh = true;
@@ -604,6 +618,15 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
     winrt::event_token playbackTok{};
     winrt::event_token propsTok{};
     winrt::event_token timelineTok{};
+    DWORD boundExplorerPid = 0;
+
+    auto currentExplorerPid = []() -> DWORD {
+        HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+        if (!tray) return 0;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(tray, &pid);
+        return pid;
+    };
 
     auto lastMgrFail = std::chrono::steady_clock::time_point{};
     auto lastSync = std::chrono::steady_clock::time_point{};
@@ -644,13 +667,19 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
         curSessionTok = {};
         sessionsTok = {};
         mgr = nullptr;
+        boundExplorerPid = 0;
     };
 
     auto ensureMgr = [&]() -> bool {
+        // Explorer 重启后（Shell_TrayWnd PID 变化），旧 SMTC Manager 的 NPSM 订阅会静默失效，必须重建！
+        const DWORD expPid = currentExplorerPid();
+        if (mgr && expPid != 0 && boundExplorerPid != 0 && expPid != boundExplorerPid) {
+            revokeMgr();
+        }
         if (mgr) return true;
         const auto now = std::chrono::steady_clock::now();
         if (lastMgrFail.time_since_epoch().count() > 0 &&
-            std::chrono::duration_cast<std::chrono::seconds>(now - lastMgrFail).count() < 10) {
+            std::chrono::duration_cast<std::chrono::seconds>(now - lastMgrFail).count() < 5) {
             return false;
         }
         try {
@@ -659,6 +688,7 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
                 lastMgrFail = now;
                 return false;
             }
+            boundExplorerPid = currentExplorerPid();
             std::weak_ptr<SharedState> weakState = state;
             curSessionTok = mgr.CurrentSessionChanged([weakState](const auto&, const auto&) {
                 if (auto s = weakState.lock()) {
@@ -693,6 +723,18 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
                            bool& outSessionChanged) {
         outSessionChanged = false;
         if (nextSession == cachedSession) return;
+        if (nextSession && cachedSession) {
+            try {
+                const auto oldPb = cachedSession.GetPlaybackInfo();
+                if (oldPb &&
+                    oldPb.PlaybackStatus() !=
+                        wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed &&
+                    cachedSession.SourceAppUserModelId() == nextSession.SourceAppUserModelId()) {
+                    return;
+                }
+            } catch (...) {
+            }
+        }
         outSessionChanged = true;
         revokeSession();
         cachedSession = nextSession;
@@ -734,7 +776,46 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
         }
     };
 
+    auto pickBestSession = [](const wmc::GlobalSystemMediaTransportControlsSessionManager& m)
+        -> wmc::GlobalSystemMediaTransportControlsSession {
+        wmc::GlobalSystemMediaTransportControlsSession cur{nullptr};
+        try {
+            cur = m.GetCurrentSession();
+        } catch (...) {
+            cur = nullptr;
+        }
+        auto isPlaying = [](const wmc::GlobalSystemMediaTransportControlsSession& s) -> bool {
+            if (!s) return false;
+            const auto pb = s.GetPlaybackInfo();
+            return pb && pb.PlaybackStatus() ==
+                             wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+        };
+        auto isOpen = [](const wmc::GlobalSystemMediaTransportControlsSession& s) -> bool {
+            if (!s) return false;
+            const auto pb = s.GetPlaybackInfo();
+            return pb && pb.PlaybackStatus() !=
+                             wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed;
+        };
+
+        if (isPlaying(cur)) return cur;
+
+        wmc::GlobalSystemMediaTransportControlsSession firstOpen{nullptr};
+        const auto sessions = m.GetSessions();
+        if (sessions) {
+            const uint32_t count = sessions.Size();
+            for (uint32_t i = 0; i < count; ++i) {
+                auto s = sessions.GetAt(i);
+                if (!s) continue;
+                if (isPlaying(s)) return s;
+                if (!firstOpen && isOpen(s)) firstOpen = s;
+            }
+        }
+        if (isOpen(cur)) return cur;
+        return firstOpen;
+    };
+
     while (!state->shuttingDown.load()) {
+        bool doMgrReset = false;
         bool doRescan = false;
         bool doPlayback = false;
         bool doProps = false;
@@ -744,26 +825,37 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
 
         {
             std::unique_lock<std::mutex> lock(state->wakeMutex);
-            const auto waitDur = std::chrono::seconds(15);
+            const auto waitDur = std::chrono::seconds(5);
             state->wakeCv.wait_for(lock, waitDur, [&]() {
                 return state->shuttingDown.load() || !state->pendingCommands.empty() ||
-                       state->needSessionRescan || state->needPlaybackRefresh ||
+                       state->needMgrReset || state->needSessionRescan || state->needPlaybackRefresh ||
                        state->needPropsRefresh || state->needTimelineRefresh || state->forceRefresh;
             });
             if (state->shuttingDown.load()) break;
 
             cmds.swap(state->pendingCommands);
+            doMgrReset = state->needMgrReset;
             doRescan = state->needSessionRescan;
             doPlayback = state->needPlaybackRefresh;
             doProps = state->needPropsRefresh;
             doTimeline = state->needTimelineRefresh;
             doForce = state->forceRefresh;
 
+            state->needMgrReset = false;
             state->needSessionRescan = false;
             state->needPlaybackRefresh = false;
             state->needPropsRefresh = false;
             state->needTimelineRefresh = false;
             state->forceRefresh = false;
+        }
+
+        if (doMgrReset) {
+            revokeMgr();
+            lastMgrFail = {};
+            doRescan = true;
+            doPlayback = true;
+            doProps = true;
+            doTimeline = true;
         }
 
         // 事件突发防抖合并：若某些播放器高频连发 SMTC 事件，短暂合并再查询，避免 RPC 放大
@@ -774,11 +866,23 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
                 std::unique_lock<std::mutex> lock(state->wakeMutex);
                 state->wakeCv.wait_for(
                     lock, std::chrono::milliseconds(300 - sinceLast.count()),
-                    [&]() { return state->shuttingDown.load() || !state->pendingCommands.empty() || state->forceRefresh; });
+                    [&]() {
+                        return state->shuttingDown.load() || !state->pendingCommands.empty() ||
+                               state->needMgrReset || state->forceRefresh;
+                    });
                 if (state->shuttingDown.load()) break;
                 if (!state->pendingCommands.empty()) {
                     cmds.insert(cmds.end(), state->pendingCommands.begin(), state->pendingCommands.end());
                     state->pendingCommands.clear();
+                }
+                if (state->needMgrReset) {
+                    revokeMgr();
+                    lastMgrFail = {};
+                    doRescan = true;
+                    doPlayback = true;
+                    doProps = true;
+                    doTimeline = true;
+                    state->needMgrReset = false;
                 }
                 doRescan = doRescan || state->needSessionRescan;
                 doPlayback = doPlayback || state->needPlaybackRefresh;
@@ -799,7 +903,7 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
             if (ensureMgr()) {
                 try {
                     auto target = cachedSession;
-                    if (!target) target = mgr.GetCurrentSession();
+                    if (!target) target = pickBestSession(mgr);
                     if (target) {
                         if (cmd == MediaCommand::TogglePlayPause) {
                             handled = target.TryTogglePlayPauseAsync().get();
@@ -818,6 +922,7 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
                 else if (cmd == MediaCommand::NextTrack) SystemAudio::SendMediaNext();
                 else if (cmd == MediaCommand::PrevTrack) SystemAudio::SendMediaPrev();
             }
+            doRescan = true;
             doPlayback = true;
             doTimeline = true;
             if (cmd != MediaCommand::TogglePlayPause) doProps = true;
@@ -827,13 +932,19 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
         const bool periodicCheck =
             !doRescan && !doPlayback && !doProps && !doTimeline && !doForce &&
             (lastSync.time_since_epoch().count() == 0 ||
-             std::chrono::duration_cast<std::chrono::seconds>(now - lastSync).count() >= 14);
+             std::chrono::duration_cast<std::chrono::seconds>(now - lastSync).count() >= 4);
         if (periodicCheck) {
-            if (!mgr || !cachedSession) doRescan = true;
-            else {
-                doPlayback = true;
-                doTimeline = true;
+            // 每 5 秒低频兜底：未在播放或无会话时扫描全量会话，正在播放时仅同步状态/时间轴与检查 Explorer PID
+            bool currentlyPlaying = false;
+            {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                currentlyPlaying = state->snapshot.hasSession && state->snapshot.playing;
             }
+            if (!mgr || !cachedSession || !currentlyPlaying) {
+                doRescan = true;
+            }
+            doPlayback = true;
+            doTimeline = true;
         }
 
         if (!doRescan && !doPlayback && !doProps && !doTimeline && !doForce) continue;
@@ -854,11 +965,7 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
         if (ensureMgr()) {
             try {
                 if (doRescan || doForce || !cachedSession) {
-                    auto session = mgr.GetCurrentSession();
-                    if (!session) {
-                        const auto sessions = mgr.GetSessions();
-                        if (sessions && sessions.Size() > 0) session = sessions.GetAt(0);
-                    }
+                    auto session = pickBestSession(mgr);
                     bool sessionChanged = false;
                     bindSession(session, sessionChanged);
                     if (sessionChanged) {
@@ -875,15 +982,47 @@ void MediaSession::SmtcWorkerLoop(const std::shared_ptr<SharedState>& state) {
                             pb ? pb.PlaybackStatus()
                                : wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed;
                         if (status == wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed) {
-                            next.hasSession = false;
-                            next.playing = false;
+                            // 当前会话已关闭：立即解绑并尝试切换到其它存活会话，避免永久卡在死会话上
+                            revokeSession();
+                            auto alt = pickBestSession(mgr);
+                            if (alt) {
+                                bool altChanged = false;
+                                bindSession(alt, altChanged);
+                                const auto altPb = cachedSession ? cachedSession.GetPlaybackInfo() : nullptr;
+                                const auto altStatus =
+                                    altPb ? altPb.PlaybackStatus()
+                                          : wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed;
+                                if (altStatus !=
+                                    wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Closed) {
+                                    next.hasSession = true;
+                                    next.playing =
+                                        (altStatus ==
+                                         wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                                    next.rawAppId = std::wstring(cachedSession.SourceAppUserModelId());
+                                    next.sourceApp = CleanSourceAppName(next.rawAppId);
+                                    doProps = true;
+                                    doTimeline = true;
+                                } else {
+                                    revokeSession();
+                                    next.hasSession = false;
+                                    next.playing = false;
+                                }
+                            } else {
+                                next.hasSession = false;
+                                next.playing = false;
+                            }
                         } else {
+                            const bool wasPlaying = next.playing;
                             next.hasSession = true;
                             next.playing =
                                 (status ==
                                  wmc::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
                             next.rawAppId = std::wstring(cachedSession.SourceAppUserModelId());
                             next.sourceApp = CleanSourceAppName(next.rawAppId);
+                            if (!wasPlaying && next.playing) {
+                                doProps = true;
+                                doTimeline = true;
+                            }
                         }
                     }
 

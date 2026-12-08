@@ -236,44 +236,105 @@ void CollectLegacyTrayPaths(std::vector<RegisteredTrayPath>& out) {
 // 收集系统登记的托盘应用可执行文件路径：
 // - Windows 11 22H2+：HKCU\Control Panel\NotifyIconSettings
 // - Windows 10：回退到 TrayNotify\IconStreams（ROT13）
-std::vector<RegisteredTrayPath> CollectRegisteredTrayPaths() {
-    std::vector<RegisteredTrayPath> out;
+// 通过 RegQueryInfoKeyW 的 ftLastWriteTime 缓存解析结果，注册表未变更时零子键遍历/零 KnownFolder 解析。
+const std::vector<RegisteredTrayPath>& CollectRegisteredTrayPaths() {
+    static std::vector<RegisteredTrayPath> s_cached;
+    static bool s_hasCache = false;
+    static bool s_usedModern = false;
+    static DWORD s_cachedSubKeys = 0;
+    static FILETIME s_cachedWriteTime{};
+    static ULONGLONG s_lastRefreshMs = 0;
+
+    const ULONGLONG now = GetTickCount64();
 
     HKEY hNotify = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\NotifyIconSettings", 0, KEY_READ, &hNotify) ==
         ERROR_SUCCESS) {
-        wchar_t subName[128]{};
-        for (DWORD idx = 0;; ++idx) {
-            DWORD subLen = ARRAYSIZE(subName);
-            if (RegEnumKeyExW(hNotify, idx, subName, &subLen, nullptr, nullptr, nullptr, nullptr) !=
-                ERROR_SUCCESS) {
-                break;
+        DWORD subKeys = 0;
+        FILETIME ftWrite{};
+        if (RegQueryInfoKeyW(hNotify, nullptr, nullptr, nullptr, &subKeys, nullptr, nullptr, nullptr, nullptr,
+                             nullptr, nullptr, &ftWrite) == ERROR_SUCCESS &&
+            subKeys > 0) {
+            if (s_hasCache && s_usedModern && s_cachedSubKeys == subKeys &&
+                s_cachedWriteTime.dwLowDateTime == ftWrite.dwLowDateTime &&
+                s_cachedWriteTime.dwHighDateTime == ftWrite.dwHighDateTime &&
+                (now - s_lastRefreshMs) < 120000) {
+                RegCloseKey(hNotify);
+                return s_cached;
             }
-            HKEY sub = nullptr;
-            if (RegOpenKeyExW(hNotify, subName, 0, KEY_READ, &sub) != ERROR_SUCCESS) continue;
 
-            wchar_t exeBuf[MAX_PATH * 2]{};
-            DWORD cbExe = sizeof(exeBuf);
-            wchar_t tipBuf[256]{};
-            DWORD cbTip = sizeof(tipBuf);
-            RegQueryValueExW(sub, L"ExecutablePath", nullptr, nullptr, reinterpret_cast<BYTE*>(exeBuf),
-                             &cbExe);
-            RegQueryValueExW(sub, L"InitialTooltip", nullptr, nullptr, reinterpret_cast<BYTE*>(tipBuf),
-                             &cbTip);
-            RegCloseKey(sub);
+            std::vector<RegisteredTrayPath> fresh;
+            fresh.reserve(subKeys);
+            wchar_t subName[128]{};
+            for (DWORD idx = 0;; ++idx) {
+                DWORD subLen = ARRAYSIZE(subName);
+                if (RegEnumKeyExW(hNotify, idx, subName, &subLen, nullptr, nullptr, nullptr, nullptr) !=
+                    ERROR_SUCCESS) {
+                    break;
+                }
+                HKEY sub = nullptr;
+                if (RegOpenKeyExW(hNotify, subName, 0, KEY_READ, &sub) != ERROR_SUCCESS) continue;
 
-            exeBuf[ARRAYSIZE(exeBuf) - 1] = L'\0';
-            tipBuf[ARRAYSIZE(tipBuf) - 1] = L'\0';
-            if (exeBuf[0]) out.push_back({exeBuf, tipBuf});
+                wchar_t exeBuf[MAX_PATH * 2]{};
+                DWORD cbExe = sizeof(exeBuf);
+                wchar_t tipBuf[256]{};
+                DWORD cbTip = sizeof(tipBuf);
+                RegQueryValueExW(sub, L"ExecutablePath", nullptr, nullptr, reinterpret_cast<BYTE*>(exeBuf),
+                                 &cbExe);
+                RegQueryValueExW(sub, L"InitialTooltip", nullptr, nullptr, reinterpret_cast<BYTE*>(tipBuf),
+                                 &cbTip);
+                RegCloseKey(sub);
+
+                exeBuf[ARRAYSIZE(exeBuf) - 1] = L'\0';
+                tipBuf[ARRAYSIZE(tipBuf) - 1] = L'\0';
+                if (exeBuf[0]) {
+                    std::wstring norm = NormalizeNotifyExecutablePath(exeBuf);
+                    if (!norm.empty()) fresh.push_back({std::move(norm), tipBuf});
+                }
+            }
+            RegCloseKey(hNotify);
+            s_cached = std::move(fresh);
+            s_hasCache = true;
+            s_usedModern = true;
+            s_cachedSubKeys = subKeys;
+            s_cachedWriteTime = ftWrite;
+            s_lastRefreshMs = now;
+            return s_cached;
         }
         RegCloseKey(hNotify);
     }
 
-    // 现代键不存在（Win10）或为空时，回退到传统的 IconStreams。
-    if (out.empty()) {
-        CollectLegacyTrayPaths(out);
+    // 现代键不存在（Win10）或为空时，回退到传统的 IconStreams，同样按键修改时间缓存。
+    FILETIME legacyWrite{};
+    bool hasLegacyWrite = false;
+    HKEY hLegacy = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+                      L"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\TrayNotify",
+                      0, KEY_READ, &hLegacy) == ERROR_SUCCESS) {
+        hasLegacyWrite =
+            (RegQueryInfoKeyW(hLegacy, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                              nullptr, nullptr, &legacyWrite) == ERROR_SUCCESS);
+        RegCloseKey(hLegacy);
     }
-    return out;
+    if (s_hasCache && !s_usedModern && hasLegacyWrite &&
+        s_cachedWriteTime.dwLowDateTime == legacyWrite.dwLowDateTime &&
+        s_cachedWriteTime.dwHighDateTime == legacyWrite.dwHighDateTime &&
+        (now - s_lastRefreshMs) < 120000) {
+        return s_cached;
+    }
+
+    std::vector<RegisteredTrayPath> fresh;
+    CollectLegacyTrayPaths(fresh);
+    for (auto& item : fresh) {
+        item.path = NormalizeNotifyExecutablePath(item.path);
+    }
+    s_cached = std::move(fresh);
+    s_hasCache = true;
+    s_usedModern = false;
+    s_cachedSubKeys = 0;
+    s_cachedWriteTime = legacyWrite;
+    s_lastRefreshMs = now;
+    return s_cached;
 }
 
 void CollectFromHwnd(IUIAutomation* uia, HWND rootHwnd, bool fromOverflow,
@@ -684,7 +745,7 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
     std::unordered_set<std::wstring> seenPaths;
 
     for (const auto& registered : CollectRegisteredTrayPaths()) {
-        const std::wstring normExe = NormalizeNotifyExecutablePath(registered.path);
+        const std::wstring& normExe = registered.path;
         if (normExe.empty()) continue;
         const std::wstring normLower = AppResolver::NormalizeLower(normExe);
         const std::wstring fileNameLower =

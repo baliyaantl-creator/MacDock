@@ -48,6 +48,8 @@ private:
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     void ComputeTargetGeometry(float& outWDip, float& outHDip, float& outTopDip, float& outRadiusDip) const;
+    void EnsureAnimTimer(UINT intervalMs);
+    void StopAnimTimer();
     void StepPhysics(float dt);
     void Redraw();
     HitZone HitTest(float localDipX, float localDipY) const;
@@ -97,4 +99,12 @@ private:
     float m_notifRemainSec = 0.0f;
     SystemNotificationItem m_notifItem{};
     MediaSnapshot m_snap{};
+
+    UINT m_animTimerMs = 0;
+    ULONGLONG m_lastStepMs = 0;
+    int m_lastWinX = 0;
+    int m_lastWinY = 0;
+    int m_lastWinW = 0;
+    int m_lastWinH = 0;
+    bool m_winShown = false;
 };

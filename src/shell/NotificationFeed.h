@@ -30,6 +30,7 @@ public:
     ~NotificationFeed();
 
     void RequestRefresh(bool force = false);
+    void ResetConnection();
     std::vector<SystemNotificationItem> Items() const;
     size_t UnreadCount() const;
     bool PopNewBanner(SystemNotificationItem& outItem);
@@ -61,6 +62,7 @@ private:
         // 常驻 MTA 工作线程同步状态（合并刷新/移除请求，彻底杜绝周期性 detach 线程与 MTA 反复销毁）
         std::mutex wakeMutex;
         std::condition_variable wakeCv;
+        bool needReset = false;
         bool pendingRefresh = false;
         bool forceRefresh = false;
         bool pendingClearAll = false;

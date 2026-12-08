@@ -470,6 +470,18 @@ void NotificationFeed::RequestRefresh(bool force) {
     m_state->wakeCv.notify_one();
 }
 
+void NotificationFeed::ResetConnection() {
+    if (!m_state || m_state->shuttingDown.load()) return;
+    EnsureWorkerStarted();
+    {
+        std::lock_guard<std::mutex> lock(m_state->wakeMutex);
+        m_state->needReset = true;
+        m_state->pendingRefresh = true;
+        m_state->forceRefresh = true;
+    }
+    m_state->wakeCv.notify_one();
+}
+
 void NotificationFeed::WorkerLoop(const std::shared_ptr<SharedState>& state) {
     bool apartmentInit = false;
     try {
@@ -486,32 +498,47 @@ void NotificationFeed::WorkerLoop(const std::shared_ptr<SharedState>& state) {
 
     wunm::UserNotificationListener listener{nullptr};
     winrt::event_token changedTok{};
-    try {
-        listener = wunm::UserNotificationListener::Current();
-        if (listener && listener.GetAccessStatus() == wunm::UserNotificationListenerAccessStatus::Allowed) {
-            std::weak_ptr<SharedState> weakState = state;
+    auto revokeListener = [&]() {
+        if (listener && changedTok.value != 0) {
             try {
-                changedTok = listener.NotificationChanged([weakState](const auto&, const auto&) {
-                    if (auto s = weakState.lock()) {
-                        {
-                            std::lock_guard<std::mutex> lock(s->wakeMutex);
-                            s->pendingRefresh = true;
-                            s->forceRefresh = true;
-                        }
-                        s->wakeCv.notify_one();
-                    }
-                });
+                listener.NotificationChanged(changedTok);
             } catch (...) {
-                changedTok = {};
             }
         }
-    } catch (...) {
+        changedTok = {};
         listener = nullptr;
-    }
+    };
+    auto connectListener = [&]() {
+        revokeListener();
+        try {
+            listener = wunm::UserNotificationListener::Current();
+            if (listener && listener.GetAccessStatus() == wunm::UserNotificationListenerAccessStatus::Allowed) {
+                std::weak_ptr<SharedState> weakState = state;
+                try {
+                    changedTok = listener.NotificationChanged([weakState](const auto&, const auto&) {
+                        if (auto s = weakState.lock()) {
+                            {
+                                std::lock_guard<std::mutex> lock(s->wakeMutex);
+                                s->pendingRefresh = true;
+                                s->forceRefresh = true;
+                            }
+                            s->wakeCv.notify_one();
+                        }
+                    });
+                } catch (...) {
+                    changedTok = {};
+                }
+            }
+        } catch (...) {
+            listener = nullptr;
+        }
+    };
+    connectListener();
 
     auto lastFetch = std::chrono::steady_clock::time_point{};
 
     while (!state->shuttingDown.load()) {
+        bool doReset = false;
         bool doRefresh = false;
         bool doForce = false;
         bool doClearAll = false;
@@ -520,19 +547,25 @@ void NotificationFeed::WorkerLoop(const std::shared_ptr<SharedState>& state) {
         {
             std::unique_lock<std::mutex> lock(state->wakeMutex);
             state->wakeCv.wait(lock, [&]() {
-                return state->shuttingDown.load() || state->pendingRefresh || state->pendingClearAll ||
-                       !state->pendingDismissWinrtIds.empty();
+                return state->shuttingDown.load() || state->needReset || state->pendingRefresh ||
+                       state->pendingClearAll || !state->pendingDismissWinrtIds.empty();
             });
             if (state->shuttingDown.load()) break;
 
+            doReset = state->needReset;
             doRefresh = state->pendingRefresh;
             doForce = state->forceRefresh;
             doClearAll = state->pendingClearAll;
             dismissIds.swap(state->pendingDismissWinrtIds);
 
+            state->needReset = false;
             state->pendingRefresh = false;
             state->forceRefresh = false;
             state->pendingClearAll = false;
+        }
+
+        if (doReset) {
+            connectListener();
         }
 
         if (doClearAll && listener) {

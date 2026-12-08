@@ -43,6 +43,7 @@ public:
     ~MediaSession();
 
     void RequestRefresh(bool force = false);
+    void ResetConnection();
     MediaSnapshot Snapshot() const;
 
     void TogglePlayPause();
@@ -77,6 +78,7 @@ private:
         // 常驻 MTA 工作线程同步状态（避免轮询反复 detach 线程与 init/uninit MTA 引发 COM/NPSM 风暴）
         std::mutex wakeMutex;
         std::condition_variable wakeCv;
+        bool needMgrReset = false;
         bool needSessionRescan = true;
         bool needPlaybackRefresh = true;
         bool needPropsRefresh = true;

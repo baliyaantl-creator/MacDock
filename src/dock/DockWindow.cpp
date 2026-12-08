@@ -1561,8 +1561,8 @@ void DockWindow::PollBackgroundFeeds() {
         if (m_config.dynamicIslandEnabled) m_dynamicIsland.RefreshMedia();
     }
 
-    // 3. 轻量级前台快照缓存（仅走 <1.5ms 极速 BitBlt，每 ~2s 采样一次，绝不卡顿主线程）
-    if (m_config.enableMinimizeAnim && !m_genie.IsAnimating() && (m_bgPollTick % 8 == 0)) {
+    // 3. 轻量级前台快照缓存（仅走 <1.5ms 极速 BitBlt；全屏时跳过，同一窗口 15s 节流且空闲不回读 GPU）
+    if (m_config.enableMinimizeAnim && !m_fullscreenActive && !m_genie.IsAnimating() && (m_bgPollTick % 8 == 0)) {
         if (HWND fg = m_windowTracker.ForegroundWindow()) {
             m_genie.CacheWindowSnapshot(fg);
         }
@@ -3461,6 +3461,9 @@ LRESULT CALLBACK DockWindow::InputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
 LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == m_taskbar.TaskbarCreatedMessage() && msg != 0) {
         m_taskbar.HandleTaskbarCreated();
+        // Explorer 重启后重建 SMTC 与系统通知 WinRT 订阅代理，避免缓存句柄失效导致不识别音乐/通知
+        m_mediaSession.ResetConnection();
+        m_notificationFeed.ResetConnection();
         RemoveTrayIcon();
         CreateTrayIcon();
         return 0;
@@ -3544,7 +3547,9 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         Wake();
                     }
                 }
-                CheckOcclusion();
+                if ((m_bgPollTick % 2) == 0) {
+                    CheckOcclusion();
+                }
                 m_taskbar.EnforceHidden();
                 PollBackgroundFeeds();
                 CheckMultiMonitorFollow();

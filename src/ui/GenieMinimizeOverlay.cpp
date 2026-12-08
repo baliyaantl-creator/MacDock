@@ -163,7 +163,16 @@ void GenieMinimizeOverlay::CacheWindowSnapshot(HWND hwnd) {
 
     const ULONGLONG now = GetTickCount64();
     auto it = m_cache.find(hwnd);
-    if (it != m_cache.end() && now - it->second.tickMs < 2000) return;
+    if (it != m_cache.end()) {
+        // 同一前台窗口至少间隔 15 秒再刷新，避免每 2 秒强制 DWM 桌面帧回读；
+        // 若用户已空闲超过 15 秒则完全跳过 GPU 回读。
+        if (now - it->second.tickMs < 15000) return;
+        LASTINPUTINFO lii{};
+        lii.cbSize = sizeof(lii);
+        if (GetLastInputInfo(&lii) && (static_cast<DWORD>(GetTickCount()) - lii.dwTime) > 15000) {
+            return;
+        }
+    }
 
     // 定期缓存仅走极速 BitBlt（<1.5ms），绝不在后台定时器里调用耗时 PrintWindow 拖卡 UI！
     RECT wr{};

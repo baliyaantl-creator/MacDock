@@ -2,6 +2,7 @@
 
 #include "app/App.h"
 #include "core/Log.h"
+#include "shell/SystemAudio.h"
 #include "shell/SystemControl.h"
 #include "shell/TaskbarController.h"
 #include "stage/StageManager.h"
@@ -58,6 +59,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     WindowTrafficLights::EmergencyRestoreAllStyles();
     StageManager::EmergencyRestoreWindows();
     TaskbarController::EmergencyRestoreTaskbar();
+    SystemAudio::Shutdown();
     if (SUCCEEDED(oleHr)) OleUninitialize();
     if (singleMutex) CloseHandle(singleMutex);
     return exitCode;

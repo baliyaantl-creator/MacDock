@@ -104,7 +104,13 @@ void WeatherService::RequestRefresh(const std::wstring& city, bool force) {
         const bool freshEnough =
             m_state->snap.loaded &&
             std::chrono::duration_cast<std::chrono::minutes>(now - m_state->lastFetch).count() < 25;
-        if (!force && sameCity && freshEnough) return;
+        // 离线或 wttr.in 超时失败后退避 3 分钟再重试，避免每 2.4 秒无限起线程与建 HTTPS 连接
+        const bool failedRecently =
+            !m_state->snap.loaded && m_state->lastAttempt.time_since_epoch().count() > 0 &&
+            std::chrono::duration_cast<std::chrono::seconds>(now - m_state->lastAttempt).count() < 180;
+        if (!force && sameCity && (freshEnough || failedRecently)) return;
+        m_state->lastCity = city;
+        m_state->lastAttempt = now;
         m_state->snap.loading = true;
     }
 

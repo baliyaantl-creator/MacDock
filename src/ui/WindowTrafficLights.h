@@ -32,7 +32,7 @@ private:
     bool IsEligibleAppWindow(HWND hwnd) const;
     void AttachToWindow(HWND target);
     void HideOverlays();
-    void UpdateOverlayPositions();
+    void UpdateOverlayPositions(bool resampleColor);
     void RenderLeftLayered();
     void RenderRightMaskLayered();
     void RestoreAllModifiedStyles();
@@ -44,7 +44,11 @@ private:
     HWND m_leftHwnd = nullptr;
     HWND m_rightMaskHwnd = nullptr;
     HWINEVENTHOOK m_hookFg = nullptr;
+    HWINEVENTHOOK m_hookDestroy = nullptr;
     HWINEVENTHOOK m_hookLoc = nullptr;
+
+    winrt::com_ptr<IWICImagingFactory> m_wicFactory;
+    winrt::com_ptr<ID2D1Factory1> m_d2dFactory;
 
     bool m_enabled = false;
     HWND m_targetHwnd = nullptr;
@@ -53,6 +57,16 @@ private:
     int m_hoverBtn = -1;  // 0=Close, 1=Min, 2=Max
     COLORREF m_sampledTitleBg = RGB(30, 32, 36);
     bool m_needsRightMask = false;
+
+    bool m_leftRendered = false;
+    float m_lastLeftDpi = 0.0f;
+    COLORREF m_lastLeftColor = 0;
+    bool m_lastLeftHoverGroup = false;
+    int m_lastLeftHoverBtn = -2;
+
+    bool m_rightRendered = false;
+    float m_lastRightDpi = 0.0f;
+    COLORREF m_lastRightColor = 0;
 
     std::unordered_map<HWND, LONG_PTR> m_savedStyles;
 };

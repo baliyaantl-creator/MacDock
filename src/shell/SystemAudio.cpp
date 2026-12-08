@@ -1,11 +1,68 @@
 #include "pch.h"
 
+#include <atomic>
+
 #include "core/MathUtil.h"
 #include "shell/SystemAudio.h"
 
 namespace {
 
-winrt::com_ptr<IAudioEndpointVolume> OpenDefaultEndpointVolume() {
+class AudioDeviceNotifyClient final : public IMMNotificationClient {
+public:
+    explicit AudioDeviceNotifyClient(std::atomic<bool>* dirtyFlag) : m_dirty(dirtyFlag) {}
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --m_refs;
+        if (n == 0) delete this;
+        return n;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override {
+        if (m_dirty) m_dirty->store(true, std::memory_order_relaxed);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override {
+        if (m_dirty) m_dirty->store(true, std::memory_order_relaxed);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && role == eConsole && m_dirty) {
+            m_dirty->store(true, std::memory_order_relaxed);
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override {
+        return S_OK;
+    }
+
+private:
+    std::atomic<ULONG> m_refs{1};
+    std::atomic<bool>* m_dirty = nullptr;
+};
+
+struct CachedAudioEndpoint {
+    DWORD ownerTid = 0;
+    winrt::com_ptr<IMMDeviceEnumerator> enumerator;
+    winrt::com_ptr<IAudioEndpointVolume> volume;
+    winrt::com_ptr<AudioDeviceNotifyClient> notifyClient;
+    std::atomic<bool> dirty{false};
+};
+
+CachedAudioEndpoint g_audioCache;
+
+winrt::com_ptr<IAudioEndpointVolume> CreateFreshEndpointVolume() {
     winrt::com_ptr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
                                 IID_PPV_ARGS(enumerator.put()))) ||
@@ -21,6 +78,58 @@ winrt::com_ptr<IAudioEndpointVolume> OpenDefaultEndpointVolume() {
                                 reinterpret_cast<void**>(vol.put())))) {
         return nullptr;
     }
+    return vol;
+}
+
+void InvalidateCachedEndpoint() {
+    if (g_audioCache.ownerTid == GetCurrentThreadId()) {
+        g_audioCache.volume = nullptr;
+    } else {
+        g_audioCache.dirty.store(true, std::memory_order_relaxed);
+    }
+}
+
+winrt::com_ptr<IAudioEndpointVolume> OpenDefaultEndpointVolume() {
+    const DWORD tid = GetCurrentThreadId();
+    if (g_audioCache.ownerTid == 0) {
+        g_audioCache.ownerTid = tid;
+    }
+    if (g_audioCache.ownerTid != tid) {
+        return CreateFreshEndpointVolume();
+    }
+
+    if (g_audioCache.dirty.exchange(false, std::memory_order_relaxed)) {
+        g_audioCache.volume = nullptr;
+    }
+    if (g_audioCache.volume) {
+        return g_audioCache.volume;
+    }
+
+    if (!g_audioCache.enumerator) {
+        if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                    IID_PPV_ARGS(g_audioCache.enumerator.put()))) ||
+            !g_audioCache.enumerator) {
+            return nullptr;
+        }
+        g_audioCache.notifyClient.attach(new AudioDeviceNotifyClient(&g_audioCache.dirty));
+        if (FAILED(g_audioCache.enumerator->RegisterEndpointNotificationCallback(
+                g_audioCache.notifyClient.get()))) {
+            g_audioCache.notifyClient = nullptr;
+        }
+    }
+
+    winrt::com_ptr<IMMDevice> device;
+    if (FAILED(g_audioCache.enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.put())) ||
+        !device) {
+        return nullptr;
+    }
+    winrt::com_ptr<IAudioEndpointVolume> vol;
+    if (FAILED(device->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr,
+                                reinterpret_cast<void**>(vol.put()))) ||
+        !vol) {
+        return nullptr;
+    }
+    g_audioCache.volume = vol;
     return vol;
 }
 
@@ -52,29 +161,55 @@ std::wstring FormatMinutesChinese(int mins) {
 }  // namespace
 
 bool SystemAudio::GetVolume(float& outLevel, bool& outMuted) {
-    auto vol = OpenDefaultEndpointVolume();
-    if (!vol) return false;
-    float scalar = 0.0f;
-    BOOL muted = FALSE;
-    if (FAILED(vol->GetMasterVolumeLevelScalar(&scalar))) return false;
-    if (FAILED(vol->GetMute(&muted))) muted = FALSE;
-    outLevel = mathx::Clamp(scalar, 0.0f, 1.0f);
-    outMuted = (muted != FALSE);
-    return true;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto vol = OpenDefaultEndpointVolume();
+        if (!vol) return false;
+        float scalar = 0.0f;
+        BOOL muted = FALSE;
+        if (SUCCEEDED(vol->GetMasterVolumeLevelScalar(&scalar))) {
+            if (FAILED(vol->GetMute(&muted))) muted = FALSE;
+            outLevel = mathx::Clamp(scalar, 0.0f, 1.0f);
+            outMuted = (muted != FALSE);
+            return true;
+        }
+        InvalidateCachedEndpoint();
+    }
+    return false;
 }
 
 bool SystemAudio::SetVolume(float level) {
-    auto vol = OpenDefaultEndpointVolume();
-    if (!vol) return false;
     const float clamped = mathx::Clamp(level, 0.0f, 1.0f);
-    if (clamped > 0.005f) vol->SetMute(FALSE, nullptr);
-    return SUCCEEDED(vol->SetMasterVolumeLevelScalar(clamped, nullptr));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto vol = OpenDefaultEndpointVolume();
+        if (!vol) return false;
+        if (clamped > 0.005f) vol->SetMute(FALSE, nullptr);
+        if (SUCCEEDED(vol->SetMasterVolumeLevelScalar(clamped, nullptr))) return true;
+        InvalidateCachedEndpoint();
+    }
+    return false;
 }
 
 bool SystemAudio::SetMute(bool muted) {
-    auto vol = OpenDefaultEndpointVolume();
-    if (!vol) return false;
-    return SUCCEEDED(vol->SetMute(muted ? TRUE : FALSE, nullptr));
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto vol = OpenDefaultEndpointVolume();
+        if (!vol) return false;
+        if (SUCCEEDED(vol->SetMute(muted ? TRUE : FALSE, nullptr))) return true;
+        InvalidateCachedEndpoint();
+    }
+    return false;
+}
+
+void SystemAudio::Shutdown() {
+    if (g_audioCache.ownerTid == GetCurrentThreadId()) {
+        if (g_audioCache.enumerator && g_audioCache.notifyClient) {
+            g_audioCache.enumerator->UnregisterEndpointNotificationCallback(
+                g_audioCache.notifyClient.get());
+        }
+        g_audioCache.volume = nullptr;
+        g_audioCache.notifyClient = nullptr;
+        g_audioCache.enumerator = nullptr;
+        g_audioCache.ownerTid = 0;
+    }
 }
 
 bool SystemAudio::AdjustVolume(float delta) {

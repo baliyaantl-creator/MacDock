@@ -33,6 +33,7 @@ private:
         WeatherSnapshot snap;
         std::wstring lastCity;
         std::chrono::steady_clock::time_point lastFetch{};
+        std::chrono::steady_clock::time_point lastAttempt{};
         std::atomic<bool> fetching{false};
         std::atomic<bool> shuttingDown{false};
     };

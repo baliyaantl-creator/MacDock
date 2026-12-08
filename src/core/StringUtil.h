@@ -1,7 +1,9 @@
 #pragma once
 
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace Str {
 
@@ -32,10 +34,31 @@ inline std::wstring ExpandEnv(const std::wstring& s) {
 }
 
 inline std::wstring KnownFolder(REFKNOWNFOLDERID id) {
+    struct CachedFolder {
+        KNOWNFOLDERID id;
+        std::wstring path;
+    };
+    static std::mutex s_mu;
+    static std::vector<CachedFolder> s_cache;
+    {
+        std::lock_guard<std::mutex> lock(s_mu);
+        for (const auto& entry : s_cache) {
+            if (IsEqualGUID(entry.id, id)) return entry.path;
+        }
+    }
+
     PWSTR raw = nullptr;
     std::wstring out;
     if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_CREATE, nullptr, &raw)) && raw) out = raw;
     CoTaskMemFree(raw);
+
+    if (!out.empty()) {
+        std::lock_guard<std::mutex> lock(s_mu);
+        for (const auto& entry : s_cache) {
+            if (IsEqualGUID(entry.id, id)) return entry.path;
+        }
+        s_cache.push_back({id, out});
+    }
     return out;
 }
 
