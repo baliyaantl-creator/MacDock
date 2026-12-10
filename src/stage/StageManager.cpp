@@ -206,9 +206,83 @@ void DrawTiltedWindowQuad(ID2D1DeviceContext* ctx, const IconBitmap& snap, float
     }
 }
 
+constexpr UINT_PTR kDragHoverTimerId = 4101;
+constexpr UINT_PTR kDragFinishTimerId = 4102;
+constexpr UINT kDragHoverTickMs = 30;
+constexpr UINT kDragFinishTickMs = 80;
+constexpr ULONGLONG kDragPostDropSettleMs = 260;
+
+bool IsAnyDragMouseButtonDown() {
+    return ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0) ||
+           ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0);
+}
+
+// 轻量 OLE IDropTarget：接收任意拖放对象（文件/图片/文本/虚拟文件等）的悬停坐标，
+// 始终返回 DROPEFFECT_NONE，绝不吞掉或误删源文件，仅用于触发台前调度唤出与自动切窗。
+class StageHoverDropTarget final : public IDropTarget {
+public:
+    struct Callbacks {
+        std::function<void(POINT screenPt)> onDragOver;
+        std::function<void()> onDragLeave;
+        std::function<void()> onDrop;
+    };
+
+    explicit StageHoverDropTarget(Callbacks cbs) : m_cbs(std::move(cbs)) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppvObject = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override {
+        return static_cast<ULONG>(InterlockedIncrement(&m_refCount));
+    }
+
+    ULONG STDMETHODCALLTYPE Release() override {
+        const LONG count = InterlockedDecrement(&m_refCount);
+        if (count == 0) delete this;
+        return static_cast<ULONG>(count);
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject*, DWORD, POINTL pt, DWORD* pdwEffect) override {
+        if (m_cbs.onDragOver) m_cbs.onDragOver(POINT{pt.x, pt.y});
+        if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL pt, DWORD* pdwEffect) override {
+        if (m_cbs.onDragOver) m_cbs.onDragOver(POINT{pt.x, pt.y});
+        if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        if (m_cbs.onDragLeave) m_cbs.onDragLeave();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject*, DWORD, POINTL, DWORD* pdwEffect) override {
+        if (m_cbs.onDrop) m_cbs.onDrop();
+        if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
+        return S_OK;
+    }
+
+private:
+    LONG m_refCount = 1;
+    Callbacks m_cbs;
+};
+
 }  // namespace
 
 StageManager::~StageManager() {
+    ResetDragState(true);
+    RevokeDragDropTargets();
     RestoreAllManagedWindows();
     if (m_triggerHwnd) DestroyWindow(m_triggerHwnd);
     if (m_stripHwnd) DestroyWindow(m_stripHwnd);
@@ -261,6 +335,7 @@ void StageManager::Initialize(HINSTANCE hInst, CompositionHost& host, GraphicsDe
         m_root.Children().InsertAtTop(m_canvas);
         m_target.Root(m_root);
     }
+    RegisterDragDropTargets();
 }
 
 void StageManager::Configure(bool enabled, bool autoHide, int maxGroups, HMONITOR monitor, float dpiScale,
@@ -276,6 +351,7 @@ void StageManager::Configure(bool enabled, bool autoHide, int maxGroups, HMONITO
     m_menuBarVisible = menuBarVisible;
 
     if (!m_enabled) {
+        ResetDragState(true);
         if (wasEnabled) RestoreAllManagedWindows();
         m_surface = nullptr;
         if (m_canvas) m_canvas.Brush(nullptr);
@@ -318,6 +394,7 @@ bool StageManager::WasRecentlyMinimizedByStage(HWND hwnd) const {
 }
 
 void StageManager::RestoreAllManagedWindows() {
+    ResetDragState(true);
     for (HWND h : m_minimizedByUs) {
         if (h && IsWindow(h) && IsIconic(h)) {
             ShowWindowAsync(h, SW_RESTORE);
@@ -419,10 +496,12 @@ void StageManager::UpdateApps(const std::vector<TrackedApp>& apps) {
         if (a.HasForeground()) fgKey = a.key;
     }
 
-    // 关键 Bug 修复：用户刚点击台前调度卡片切换舞台后的 900ms 宽限期内，锁定目标为活跃舞台，
-    // 防止旧窗口的焦点残留或最小化事件把刚切出来的窗口又立刻最小化回去！
+    // 关键 Bug 修复：用户刚点击台前调度卡片切换舞台后的 900ms 宽限期内（或外部拖放切换进行中），
+    // 锁定目标为活跃舞台，防止旧窗口的焦点残留或 DoDragDrop 源窗口把刚切出来的窗口反杀回去！
     const ULONGLONG now = GetTickCount64();
-    if (now < m_activationGraceUntilMs && !m_pendingActiveKey.empty()) {
+    if (m_dragDeferMinimize && !m_pendingActiveKey.empty()) {
+        fgKey = m_pendingActiveKey;
+    } else if (now < m_activationGraceUntilMs && !m_pendingActiveKey.empty()) {
         if (fgKey == m_pendingActiveKey) {
             // 新舞台已成功获得前台焦点，可提前结束宽限
             m_activationGraceUntilMs = 0;
@@ -454,7 +533,6 @@ void StageManager::ActivateAppGroup(const std::wstring& appKey, bool addToStage)
     for (const auto& w : it->windows) {
         if (w.hwnd && IsWindow(w.hwnd)) {
             m_minimizedByUs.erase(w.hwnd);
-            if (IsIconic(w.hwnd)) ShowWindowAsync(w.hwnd, SW_RESTORE);
             Launcher::ActivateWindow(w.hwnd);
         }
     }
@@ -484,21 +562,24 @@ void StageManager::ApplyStageVisibility() {
     }
 
     // Pass 2：再将非活跃舞台的窗口收拢至左侧（同时标记给 Genie 跳过吸入动效）
-    for (const auto& app : m_apps) {
-        if (m_logic.IsActive(app.key)) continue;
-        for (const auto& w : app.windows) {
-            if (!w.hwnd || !IsWindow(w.hwnd)) continue;
-            if (!IsIconic(w.hwnd) && IsWindowVisible(w.hwnd)) {
-                if (m_liveWindowSnapshots.find(w.hwnd) == m_liveWindowSnapshots.end()) {
-                    IconBitmap cap = CaptureWindowThumb(w.hwnd, true);
-                    if (!cap.Empty()) {
-                        m_liveWindowSnapshots[w.hwnd] = std::move(cap);
-                        ++m_snapshotRevision;
+    // 外部文件拖放切窗期间暂停收拢，防止最小化正在执行 DoDragDrop 的源窗口导致拖放中断！
+    if (!m_dragDeferMinimize) {
+        for (const auto& app : m_apps) {
+            if (m_logic.IsActive(app.key)) continue;
+            for (const auto& w : app.windows) {
+                if (!w.hwnd || !IsWindow(w.hwnd)) continue;
+                if (!IsIconic(w.hwnd) && IsWindowVisible(w.hwnd)) {
+                    if (m_liveWindowSnapshots.find(w.hwnd) == m_liveWindowSnapshots.end()) {
+                        IconBitmap cap = CaptureWindowThumb(w.hwnd, true);
+                        if (!cap.Empty()) {
+                            m_liveWindowSnapshots[w.hwnd] = std::move(cap);
+                            ++m_snapshotRevision;
+                        }
                     }
+                    m_recentlyMinimizedByStageMs[w.hwnd] = now;
+                    ShowWindowAsync(w.hwnd, SW_MINIMIZE);
+                    m_minimizedByUs.insert(w.hwnd);
                 }
-                m_recentlyMinimizedByStageMs[w.hwnd] = now;
-                ShowWindowAsync(w.hwnd, SW_MINIMIZE);
-                m_minimizedByUs.insert(w.hwnd);
             }
         }
     }
@@ -560,7 +641,7 @@ void StageManager::RebuildCards(bool force) {
     m_cards.clear();
     m_hoverIndex = -1;
 
-    constexpr float kLeftPad = 14.0f;
+    constexpr float kLeftPad = 18.0f;
     constexpr float kTopPad = 10.0f;
     constexpr float kCardW = 142.0f;
     constexpr float kCardH = 104.0f;
@@ -717,13 +798,16 @@ void StageManager::UpdateStripPlacement() {
     const int topOffset = static_cast<int>(std::lround((m_menuBarVisible ? 36.0f : 14.0f) * m_dpiScale));
     const int availH = (mi.rcMonitor.bottom - mi.rcMonitor.top) - topOffset - static_cast<int>(82.0f * m_dpiScale);
     const int stripY = mi.rcMonitor.top + topOffset + std::max(0, (availH - m_winH) / 2);
-    const int stripX = mi.rcMonitor.left + static_cast<int>(std::lround(4.0f * m_dpiScale));
+    const int stripX = mi.rcMonitor.left;
+    const int triggerW = std::max(5, static_cast<int>(std::lround(6.0f * m_dpiScale)));
 
     if (m_stripHiddenByAutoHide) {
         ShowWindow(m_stripHwnd, SW_HIDE);
         if (m_triggerHwnd) {
-            SetWindowPos(m_triggerHwnd, HWND_TOPMOST, mi.rcMonitor.left, stripY, 5, std::max(180, m_winH),
-                         SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            const int triggerY = mi.rcMonitor.top + topOffset;
+            const int triggerH = std::max(std::max(180, m_winH), availH);
+            SetWindowPos(m_triggerHwnd, HWND_TOPMOST, mi.rcMonitor.left, triggerY, triggerW,
+                         triggerH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
     } else {
         if (m_triggerHwnd) ShowWindow(m_triggerHwnd, SW_HIDE);
@@ -801,6 +885,34 @@ void StageManager::Redraw() {
                 ctx->DrawTextW(cnt.c_str(), static_cast<UINT32>(cnt.size()), m_badgeFmt.get(),
                                D2D1::RectF(bx - br, by - br, bx + br, by + br), whiteB.get());
             }
+
+            // 拖放文件悬停蓄力切换进度条（避开左下角图标徽章，视觉反馈即将切入该窗口）
+            if (m_dragOverStrip && hov && m_dragHoverProgress > 0.01f) {
+                const float prog = std::clamp(m_dragHoverProgress, 0.0f, 1.0f);
+                const float barH = 4.5f * s;
+                const float barL = x + 32.0f * s;
+                const float barR = x + w - 12.0f * s;
+                const float barT = y + h - 13.0f * s;
+                const float barB = barT + barH;
+                if (barR > barL + 12.0f * s) {
+                    const float radius = barH * 0.5f;
+                    winrt::com_ptr<ID2D1SolidColorBrush> trackB, fillB;
+                    ctx->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.36f), trackB.put());
+                    ctx->CreateSolidColorBrush(D2D1::ColorF(0.16f, 0.66f, 1.0f, 0.98f), fillB.put());
+                    if (trackB) {
+                        ctx->FillRoundedRectangle(
+                            D2D1::RoundedRect(D2D1::RectF(barL, barT, barR, barB), radius, radius),
+                            trackB.get());
+                    }
+                    const float fillR = barL + std::max(barH, (barR - barL) * prog);
+                    if (fillB) {
+                        ctx->FillRoundedRectangle(
+                            D2D1::RoundedRect(D2D1::RectF(barL, barT, std::min(barR, fillR), barB),
+                                              radius, radius),
+                            fillB.get());
+                    }
+                }
+            }
         }
     });
 }
@@ -808,7 +920,7 @@ void StageManager::Redraw() {
 int StageManager::HitTestCard(float lx, float ly) const {
     for (size_t i = 0; i < m_cards.size(); ++i) {
         const auto& c = m_cards[i];
-        if (lx >= c.xDip - 8.0f && lx <= c.xDip + c.wDip + 8.0f && ly >= c.yDip - 4.0f &&
+        if (lx >= 0.0f && lx <= c.xDip + c.wDip + 8.0f && ly >= c.yDip - 4.0f &&
             ly <= c.yDip + c.hDip + 8.0f) {
             return static_cast<int>(i);
         }
@@ -895,6 +1007,294 @@ LRESULT StageManager::HandleStripMessage(HWND hwnd, UINT msg, WPARAM wParam, LPA
             }
             return 0;
         }
+
+        case WM_TIMER:
+            if (wParam == kDragHoverTimerId) {
+                OnDragHoverTimer();
+                return 0;
+            }
+            if (wParam == kDragFinishTimerId) {
+                OnDragFinishTimer();
+                return 0;
+            }
+            break;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void StageManager::RegisterDragDropTargets() {
+    if (m_stripHwnd && !m_stripDropTarget) {
+        StageHoverDropTarget::Callbacks cbs;
+        cbs.onDragOver = [this](POINT pt) { HandleStripDragOver(pt); };
+        cbs.onDragLeave = [this]() { HandleStripDragLeave(); };
+        cbs.onDrop = [this]() { HandleStripDragLeave(); };
+        m_stripDropTarget = new StageHoverDropTarget(std::move(cbs));
+        const HRESULT hr = RegisterDragDrop(m_stripHwnd, m_stripDropTarget);
+        if (FAILED(hr)) {
+            LOG(L"StageManager: RegisterDragDrop(strip) failed (0x%08X)", static_cast<unsigned>(hr));
+            m_stripDropTarget->Release();
+            m_stripDropTarget = nullptr;
+        }
+    }
+    if (m_triggerHwnd && !m_triggerDropTarget) {
+        StageHoverDropTarget::Callbacks cbs;
+        cbs.onDragOver = [this](POINT pt) { HandleTriggerDragOver(pt); };
+        // 触发条唤出台前调度条后会立即隐藏并收到 DragLeave，此时不应再把台前调度条收起
+        m_triggerDropTarget = new StageHoverDropTarget(std::move(cbs));
+        const HRESULT hr = RegisterDragDrop(m_triggerHwnd, m_triggerDropTarget);
+        if (FAILED(hr)) {
+            LOG(L"StageManager: RegisterDragDrop(trigger) failed (0x%08X)", static_cast<unsigned>(hr));
+            m_triggerDropTarget->Release();
+            m_triggerDropTarget = nullptr;
+        }
+    }
+}
+
+void StageManager::RevokeDragDropTargets() {
+    if (m_triggerDropTarget) {
+        if (m_triggerHwnd) RevokeDragDrop(m_triggerHwnd);
+        m_triggerDropTarget->Release();
+        m_triggerDropTarget = nullptr;
+    }
+    if (m_stripDropTarget) {
+        if (m_stripHwnd) RevokeDragDrop(m_stripHwnd);
+        m_stripDropTarget->Release();
+        m_stripDropTarget = nullptr;
+    }
+}
+
+void StageManager::EnsureDragHoverTimer(bool active) {
+    if (!m_stripHwnd) {
+        m_dragHoverTimerActive = false;
+        return;
+    }
+    if (active && !m_dragHoverTimerActive) {
+        if (SetTimer(m_stripHwnd, kDragHoverTimerId, kDragHoverTickMs, nullptr) != 0) {
+            m_dragHoverTimerActive = true;
+        }
+    } else if (!active && m_dragHoverTimerActive) {
+        KillTimer(m_stripHwnd, kDragHoverTimerId);
+        m_dragHoverTimerActive = false;
+    }
+}
+
+void StageManager::EnsureDragFinishTimer(bool active) {
+    if (!m_stripHwnd) {
+        m_dragFinishTimerActive = false;
+        return;
+    }
+    if (active && !m_dragFinishTimerActive) {
+        if (SetTimer(m_stripHwnd, kDragFinishTimerId, kDragFinishTickMs, nullptr) != 0) {
+            m_dragFinishTimerActive = true;
+        }
+    } else if (!active && m_dragFinishTimerActive) {
+        KillTimer(m_stripHwnd, kDragFinishTimerId);
+        m_dragFinishTimerActive = false;
+    }
+}
+
+void StageManager::ResetDragState(bool clearDeferredMinimize) {
+    EnsureDragHoverTimer(false);
+    m_dragOverStrip = false;
+    m_dragHoverProgress = 0.0f;
+    m_dragHover.Reset();
+    if (clearDeferredMinimize) {
+        EnsureDragFinishTimer(false);
+        m_dragDeferMinimize = false;
+        m_dragReleaseTimeMs = 0;
+    }
+}
+
+void StageManager::HandleTriggerDragOver(POINT screenPt) {
+    if (!m_enabled || m_cards.empty()) return;
+    if (m_stripHiddenByAutoHide) {
+        m_pointerOverStrip = true;
+        m_stripHiddenByAutoHide = false;
+        CaptureLiveStageSnapshots();
+        RebuildCards(false);
+        UpdateStripPlacement();
+    }
+    HandleStripDragOver(screenPt);
+}
+
+void StageManager::HandleStripDragOver(POINT screenPt) {
+    if (!m_enabled || !m_stripHwnd || m_cards.empty()) return;
+    m_dragOverStrip = true;
+    m_pointerOverStrip = true;
+
+    POINT clientPt = screenPt;
+    if (!ScreenToClient(m_stripHwnd, &clientPt)) return;
+    const float lx = static_cast<float>(clientPt.x) / m_dpiScale;
+    const float ly = static_cast<float>(clientPt.y) / m_dpiScale;
+    StepDragHoverAt(HitTestCard(lx, ly), screenPt);
+}
+
+void StageManager::HandleStripDragLeave() {
+    const bool hadVisual = (m_hoverIndex != -1 || m_dragHoverProgress > 0.0f);
+    ResetDragState(false);
+    m_pointerOverStrip = false;
+    m_hoverIndex = -1;
+    if (hadVisual && m_enabled && m_stripHwnd && !m_cards.empty()) {
+        Redraw();
+    }
+    CheckAutoHide();
+}
+
+void StageManager::StepDragHoverAt(int hit, POINT screenPt) {
+    const int prevHover = m_hoverIndex;
+    const float prevProgress = m_dragHoverProgress;
+    m_hoverIndex = hit;
+
+    const std::wstring hitKey =
+        (hit >= 0 && static_cast<size_t>(hit) < m_cards.size()) ? m_cards[hit].appKey : L"";
+    const ULONGLONG now = GetTickCount64();
+    const std::wstring switchKey = m_dragHover.Update(hitKey, now);
+
+    if (!switchKey.empty()) {
+        EnsureDragHoverTimer(false);
+        m_dragHoverProgress = 0.0f;
+        const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        ActivateAppGroupForDrag(switchKey, shiftHeld, screenPt);
+        return;
+    }
+
+    const bool needTick =
+        !hitKey.empty() && (hitKey != m_dragHover.blockedKey) &&
+        (!m_dragHover.hoverKey.empty() || now < m_dragHover.cooldownUntilMs);
+    EnsureDragHoverTimer(needTick);
+
+    m_dragHoverProgress = m_dragHover.Progress(now);
+    if (m_hoverIndex != prevHover || std::fabs(m_dragHoverProgress - prevProgress) > 0.015f) {
+        Redraw();
+    }
+}
+
+void StageManager::ActivateAppGroupForDrag(const std::wstring& appKey, bool addToStage, POINT screenPt) {
+    if (appKey.empty() || !m_enabled) return;
+    auto it = std::find_if(m_apps.begin(), m_apps.end(),
+                           [&](const TrackedApp& a) { return a.key == appKey; });
+    if (it == m_apps.end()) return;
+
+    const ULONGLONG now = GetTickCount64();
+    m_pendingActiveKey = appKey;
+    m_activationGraceUntilMs = now + 1200;
+    m_dragDeferMinimize = true;
+    m_dragReleaseTimeMs = 0;
+    m_logic.ActivateGroup(appKey, addToStage);
+
+    LOG(L"StageManager: drag-hover switch -> %s (merge=%d)", appKey.c_str(), addToStage ? 1 : 0);
+
+    for (const auto& w : it->windows) {
+        if (w.hwnd && IsWindow(w.hwnd)) {
+            m_minimizedByUs.erase(w.hwnd);
+            Launcher::ActivateWindow(w.hwnd);
+            if (GetForegroundWindow() != w.hwnd) {
+                SetWindowPos(w.hwnd, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    }
+
+    ApplyStageVisibility();
+    RebuildCards();
+
+    // 记录切换后当前光标下方新冒出的卡片 key，防乒乓误切回原窗口
+    std::wstring replacementKey;
+    if (m_stripHwnd && !m_cards.empty()) {
+        POINT cl = screenPt;
+        if (ScreenToClient(m_stripHwnd, &cl)) {
+            const int newHit = HitTestCard(static_cast<float>(cl.x) / m_dpiScale,
+                                           static_cast<float>(cl.y) / m_dpiScale);
+            if (newHit >= 0 && static_cast<size_t>(newHit) < m_cards.size()) {
+                replacementKey = m_cards[newHit].appKey;
+                m_hoverIndex = newHit;
+            }
+        }
+    }
+    m_dragHover.MarkSwitched(replacementKey, now);
+    m_dragHoverProgress = 0.0f;
+    Redraw();
+
+    EnsureDragFinishTimer(true);
+}
+
+void StageManager::OnDragHoverTimer() {
+    if (!m_enabled || !m_dragOverStrip || !m_stripHwnd || m_cards.empty()) {
+        EnsureDragHoverTimer(false);
+        return;
+    }
+    if (!IsAnyDragMouseButtonDown()) {
+        HandleStripDragLeave();
+        return;
+    }
+    POINT curPt{};
+    RECT stripRc{};
+    if (!GetCursorPos(&curPt) || !GetWindowRect(m_stripHwnd, &stripRc) || !PtInRect(&stripRc, curPt)) {
+        HandleStripDragLeave();
+        return;
+    }
+    POINT clientPt = curPt;
+    if (!ScreenToClient(m_stripHwnd, &clientPt)) return;
+    const float lx = static_cast<float>(clientPt.x) / m_dpiScale;
+    const float ly = static_cast<float>(clientPt.y) / m_dpiScale;
+    StepDragHoverAt(HitTestCard(lx, ly), curPt);
+}
+
+void StageManager::OnDragFinishTimer() {
+    if (!m_enabled || !m_dragDeferMinimize) {
+        EnsureDragFinishTimer(false);
+        return;
+    }
+
+    if (m_dragOverStrip || IsAnyDragMouseButtonDown()) {
+        m_dragReleaseTimeMs = 0;
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    if (m_dragReleaseTimeMs == 0) {
+        m_dragReleaseTimeMs = now;
+        return;
+    }
+    if (now - m_dragReleaseTimeMs < kDragPostDropSettleMs) {
+        return;
+    }
+
+    m_dragDeferMinimize = false;
+    m_dragReleaseTimeMs = 0;
+    EnsureDragFinishTimer(false);
+
+    // 拖放结束后确保切出的目标窗口真正获得前景焦点，再把旧源窗口安全收拢回左侧
+    if (!m_pendingActiveKey.empty() && m_logic.IsActive(m_pendingActiveKey)) {
+        auto it = std::find_if(m_apps.begin(), m_apps.end(),
+                               [&](const TrackedApp& a) { return a.key == m_pendingActiveKey; });
+        if (it != m_apps.end()) {
+            const HWND fg = GetForegroundWindow();
+            bool fgInActive = false;
+            for (const auto& app : m_apps) {
+                if (!m_logic.IsActive(app.key)) continue;
+                for (const auto& w : app.windows) {
+                    if (w.hwnd && (w.hwnd == fg || GetAncestor(fg, GA_ROOTOWNER) == w.hwnd)) {
+                        fgInActive = true;
+                        break;
+                    }
+                }
+                if (fgInActive) break;
+            }
+            if (!fgInActive) {
+                for (const auto& w : it->windows) {
+                    if (w.hwnd && IsWindow(w.hwnd)) {
+                        Launcher::ActivateWindow(w.hwnd);
+                        break;
+                    }
+                }
+            }
+        }
+        m_activationGraceUntilMs = now + 700;
+    }
+
+    ApplyStageVisibility();
+    RebuildCards();
+    NudgeActiveStageWindowsAwayFromStrip();
+    CheckAutoHide();
 }

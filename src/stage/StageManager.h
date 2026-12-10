@@ -69,8 +69,23 @@ private:
     void UpdateStripPlacement();
     int HitTestCard(float lx, float ly) const;
 
+    void RegisterDragDropTargets();
+    void RevokeDragDropTargets();
+    void HandleTriggerDragOver(POINT screenPt);
+    void HandleStripDragOver(POINT screenPt);
+    void HandleStripDragLeave();
+    void StepDragHoverAt(int hit, POINT screenPt);
+    void ActivateAppGroupForDrag(const std::wstring& appKey, bool addToStage, POINT screenPt);
+    void OnDragHoverTimer();
+    void OnDragFinishTimer();
+    void EnsureDragHoverTimer(bool active);
+    void EnsureDragFinishTimer(bool active);
+    void ResetDragState(bool clearDeferredMinimize);
+
     HWND m_stripHwnd = nullptr;
     HWND m_triggerHwnd = nullptr;
+    IDropTarget* m_stripDropTarget = nullptr;
+    IDropTarget* m_triggerDropTarget = nullptr;
     CompositionHost* m_host = nullptr;
     GraphicsDevice* m_gfx = nullptr;
 
@@ -96,6 +111,15 @@ private:
     bool m_stripHiddenByAutoHide = false;
     bool m_pointerOverStrip = false;
     int m_hoverIndex = -1;
+
+    // 外部拖放悬停自动切换状态（类似 Windows 任务栏/macOS 台前调度拖文件切窗）
+    bool m_dragOverStrip = false;
+    bool m_dragHoverTimerActive = false;
+    bool m_dragFinishTimerActive = false;
+    bool m_dragDeferMinimize = false;
+    float m_dragHoverProgress = 0.0f;
+    ULONGLONG m_dragReleaseTimeMs = 0;
+    StageDragHoverLogic m_dragHover;
 
     StageSelectionLogic m_logic;
     std::vector<TrackedApp> m_apps;

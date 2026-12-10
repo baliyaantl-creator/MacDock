@@ -157,6 +157,34 @@ void TestStageManagerLogic() {
     CHECK(st.IsActive(L"app2"));
     CHECK(st.IsActive(L"app3"));
     CHECK(st.InactiveGroups(5).size() == 2);
+
+    // 拖放悬停自动切换状态机：延时触发、进度曲线、防乒乓屏蔽、滑过不误触
+    StageDragHoverLogic drag;
+    CHECK(drag.Update(L"app2", 1000).empty());
+    CHECK(Near(drag.Progress(1000), 0.0f));
+    CHECK(drag.Update(L"app2", 1210).empty());
+    CHECK(Near(drag.Progress(1210), 0.5f));
+    // 滑过切换到另一张卡片会重置计时，不误触发原卡片
+    CHECK(drag.Update(L"app3", 1300).empty());
+    CHECK(Near(drag.Progress(1300), 0.0f));
+    CHECK(drag.Update(L"app3", 1720) == L"app3");
+
+    // 切换完成后，原槽位出现旧应用 app1，原地不动绝不乒乓切回
+    drag.MarkSwitched(L"app1", 1720);
+    CHECK(drag.Update(L"app1", 2000).empty());
+    CHECK(drag.Update(L"app1", 3500).empty());
+    CHECK(Near(drag.Progress(3500), 0.0f));
+
+    // 移到另一张卡片并在冷却后可继续触发切换
+    CHECK(drag.Update(L"app4", 2000).empty());  // 处于冷却期内，仅解除 app1 屏蔽但不计时
+    CHECK(drag.Update(L"app4", 2400).empty());  // 冷却结束，开始计时
+    CHECK(drag.Update(L"app4", 2820) == L"app4");
+
+    // 移出卡片空白后可重新悬停被屏蔽的应用
+    drag.MarkSwitched(L"app3", 2820);
+    CHECK(drag.Update(L"", 3500).empty());
+    CHECK(drag.Update(L"app3", 3600).empty());
+    CHECK(drag.Update(L"app3", 4020) == L"app3");
 }
 
 void TestMissionControlTilingNonOverlap() {
