@@ -634,6 +634,39 @@ void SendDirectToolbarRightClick(const NativeTrayButton& btn, int screenX, int s
     PostMessageW(btn.toolbar, WM_RBUTTONUP, 0, lp);
 }
 
+void SendDirectToolbarLeftClick(const NativeTrayButton& btn, bool doubleClick) {
+    if (!btn.toolbar || !IsWindow(btn.toolbar)) return;
+    const int cx = (btn.clientRect.left + btn.clientRect.right) / 2;
+    const int cy = (btn.clientRect.top + btn.clientRect.bottom) / 2;
+    const LPARAM lp = MAKELPARAM(cx, cy);
+    if (btn.ownerPid != 0) AllowSetForegroundWindow(btn.ownerPid);
+    PostMessageW(btn.toolbar, WM_MOUSEMOVE, 0, lp);
+    PostMessageW(btn.toolbar, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+    PostMessageW(btn.toolbar, WM_LBUTTONUP, 0, lp);
+    if (doubleClick) {
+        PostMessageW(btn.toolbar, WM_LBUTTONDBLCLK, MK_LBUTTON, lp);
+        PostMessageW(btn.toolbar, WM_LBUTTONUP, 0, lp);
+    }
+}
+
+void SendOwnerTrayLeftCallback(const NativeTrayButton& btn, bool version4) {
+    if (!btn.ownerHwnd || !IsWindow(btn.ownerHwnd) || btn.callbackMessage < WM_USER) return;
+    if (btn.ownerPid != 0) AllowSetForegroundWindow(btn.ownerPid);
+    if (version4) {
+        POINT pt{};
+        GetCursorPos(&pt);
+        const WPARAM wp = MAKEWPARAM(static_cast<WORD>(pt.x), static_cast<WORD>(pt.y));
+        PostMessageW(btn.ownerHwnd, btn.callbackMessage, wp, MAKELPARAM(WM_LBUTTONDOWN, btn.uID));
+        PostMessageW(btn.ownerHwnd, btn.callbackMessage, wp, MAKELPARAM(WM_LBUTTONUP, btn.uID));
+        PostMessageW(btn.ownerHwnd, btn.callbackMessage, wp, MAKELPARAM(NIN_SELECT, btn.uID));
+    } else {
+        PostMessageW(btn.ownerHwnd, btn.callbackMessage, static_cast<WPARAM>(btn.uID), WM_LBUTTONDOWN);
+        PostMessageW(btn.ownerHwnd, btn.callbackMessage, static_cast<WPARAM>(btn.uID), WM_LBUTTONUP);
+        PostMessageW(btn.ownerHwnd, btn.callbackMessage, static_cast<WPARAM>(btn.uID), WM_LBUTTONDBLCLK);
+        PostMessageW(btn.ownerHwnd, btn.callbackMessage, static_cast<WPARAM>(btn.uID), WM_LBUTTONUP);
+    }
+}
+
 bool IsSafeActivatableMainWindow(HWND hwnd) {
     if (!hwnd || !IsWindow(hwnd)) return false;
     const bool visible = IsWindowVisible(hwnd) != FALSE;
@@ -662,7 +695,7 @@ bool IsSafeActivatableMainWindow(HWND hwnd) {
     return true;
 }
 
-HWND FindLiveVisibleWindowForApp(const BackgroundTrayApp& app) {
+std::unordered_set<DWORD> CollectAppPids(const BackgroundTrayApp& app) {
     std::unordered_set<DWORD> pids;
     if (app.pid != 0) pids.insert(app.pid);
 
@@ -696,14 +729,24 @@ HWND FindLiveVisibleWindowForApp(const BackgroundTrayApp& app) {
             CloseHandle(snap);
         }
     }
+    return pids;
+}
 
-    if (pids.empty()) return nullptr;
+HWND FindLiveVisibleWindowForApp(const BackgroundTrayApp& app,
+                                 const std::unordered_set<DWORD>* precollectedPids = nullptr) {
+    std::unordered_set<DWORD> ownedPids;
+    const std::unordered_set<DWORD>* pidsPtr = precollectedPids;
+    if (!pidsPtr) {
+        ownedPids = CollectAppPids(app);
+        pidsPtr = &ownedPids;
+    }
+    if (pidsPtr->empty()) return nullptr;
 
     struct SearchCtx {
         const std::unordered_set<DWORD>* pids = nullptr;
         HWND bestVisible = nullptr;
         HWND bestIconic = nullptr;
-    } ctx{&pids, nullptr, nullptr};
+    } ctx{pidsPtr, nullptr, nullptr};
 
     EnumWindows(
         [](HWND hwnd, LPARAM lp) -> BOOL {
@@ -723,6 +766,269 @@ HWND FindLiveVisibleWindowForApp(const BackgroundTrayApp& app) {
         reinterpret_cast<LPARAM>(&ctx));
 
     return ctx.bestVisible ? ctx.bestVisible : ctx.bestIconic;
+}
+
+bool CheckAppWokenUp(const BackgroundTrayApp& app, const std::unordered_set<DWORD>& pids, HWND& outHwnd) {
+    if (HWND live = FindLiveVisibleWindowForApp(app, &pids)) {
+        outHwnd = live;
+        return true;
+    }
+    // 兼容无标题栏悬浮工具窗：只要前台窗口已经切换到该应用存活 PID 的任意可见窗口即视为唤醒成功
+    if (HWND fg = GetForegroundWindow(); fg && IsWindowVisible(fg) && !IsIconic(fg)) {
+        DWORD fgPid = 0;
+        GetWindowThreadProcessId(fg, &fgPid);
+        if (fgPid != 0 && pids.find(fgPid) != pids.end()) {
+            outHwnd = fg;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool WaitForAppWakeup(const BackgroundTrayApp& app, const std::unordered_set<DWORD>& pids, int maxMs,
+                      HWND& outHwnd) {
+    const ULONGLONG deadline = GetTickCount64() + static_cast<ULONGLONG>(std::max(0, maxMs));
+    while (true) {
+        if (CheckAppWokenUp(app, pids, outHwnd)) return true;
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) return false;
+        Sleep(static_cast<DWORD>(std::min<ULONGLONG>(20, deadline - now)));
+    }
+}
+
+bool FindMatchingTaskbarTrayButton(const BackgroundTrayApp& app, NativeTrayButton& outBest) {
+    HWND trayHost = FindWindowW(L"Shell_TrayWnd", nullptr);
+    if (!trayHost) return false;
+    std::vector<HWND> trayToolbars;
+    if (HWND notify = FindWindowExW(trayHost, nullptr, L"TrayNotifyWnd", nullptr)) {
+        CollectToolbarsDeep(notify, trayToolbars);
+    } else {
+        CollectToolbarsDeep(trayHost, trayToolbars);
+    }
+    std::vector<NativeTrayButton> trayButtons;
+    for (HWND tb : trayToolbars) CollectToolbarTrayButtons(tb, trayButtons);
+    return SelectBestMatchingButton(trayButtons, app, outBest);
+}
+
+bool FindMatchingOverflowTrayButton(const BackgroundTrayApp& app, NativeTrayButton& outBest, HWND& outHost) {
+    std::vector<HWND> toolbars;
+    if (HWND ov = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) CollectToolbarsDeep(ov, toolbars);
+    if (HWND xov = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
+        CollectToolbarsDeep(xov, toolbars);
+    }
+    std::vector<NativeTrayButton> buttons;
+    for (HWND tb : toolbars) CollectToolbarTrayButtons(tb, buttons);
+    NativeTrayButton best;
+    if (!SelectBestMatchingButton(buttons, app, best)) return false;
+    HWND owner = FindAncestorByClass(best.toolbar, L"NotifyIconOverflowWindow");
+    if (!owner) owner = FindAncestorByClass(best.toolbar, L"TopLevelWindowForOverflowXamlIsland");
+    if (!owner) return false;
+    outBest = std::move(best);
+    outHost = owner;
+    return true;
+}
+
+void ActivateHiddenViaNativeTrayWorker(BackgroundTrayApp app) {
+    struct Guard {
+        ~Guard() { g_nativeMenuInFlight.store(false, std::memory_order_release); }
+    } guard;
+
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    struct ComGuard {
+        bool ok = false;
+        ~ComGuard() {
+            if (ok) CoUninitialize();
+        }
+    } comGuard{SUCCEEDED(comHr)};
+
+    const auto pids = CollectAppPids(app);
+
+    auto finishWithWokenHwnd = [&](HWND woke, const wchar_t* method) {
+        LOG(L"TrayBridge: activate via %s app=%s hwnd=%p", method, app.name.c_str(), woke);
+        if (woke && IsWindow(woke)) {
+            Launcher::ActivateWindow(woke);
+        }
+    };
+
+    auto tryClickButtonChain = [&](const NativeTrayButton& btn, HWND overflowHost,
+                                   const std::function<void()>& ensureOverflowReady,
+                                   const wchar_t* scopeLabel) -> bool {
+        HWND woke = nullptr;
+
+        // 1. 先发送原生左键单击（适配微信 4.0 / QQ / Telegram / 飞书等单击或 Toggle 类应用，避免双击又关回托盘）
+        SendDirectToolbarLeftClick(btn, false);
+        if (WaitForAppWakeup(app, pids, 220, woke)) {
+            finishWithWokenHwnd(woke, scopeLabel);
+            return true;
+        }
+
+        // 2. 若 220ms 后未弹出窗口，说明可能是双击打开型应用（如 Steam / QQ音乐），补发原生左键双击
+        if (ensureOverflowReady) ensureOverflowReady();
+        SendDirectToolbarLeftClick(btn, true);
+        if (WaitForAppWakeup(app, pids, 260, woke)) {
+            finishWithWokenHwnd(woke, L"native-tray-dblclick");
+            return true;
+        }
+
+        // 3. 若仍在溢出区打开状态，尝试 UIA Invoke（走 Explorer 无障碍官方激活路径）
+        if (overflowHost && IsWindow(overflowHost)) {
+            if (ensureOverflowReady) ensureOverflowReady();
+            winrt::com_ptr<IUIAutomation> uia;
+            if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(uia.put()))) &&
+                uia) {
+                bool invoked = false;
+                if (!app.tooltip.empty()) invoked = TryInvokeInHwnd(uia.get(), overflowHost, app.tooltip);
+                if (!invoked && !app.name.empty()) invoked = TryInvokeInHwnd(uia.get(), overflowHost, app.name);
+                if (invoked && WaitForAppWakeup(app, pids, 220, woke)) {
+                    finishWithWokenHwnd(woke, L"overflow-uia-invoke");
+                    return true;
+                }
+            }
+        }
+
+        // 4. 兜底向托盘图标注册的 ownerHwnd 发送标准 Shell_NotifyIcon 回调（兼容 v4 与 v3）
+        if (btn.ownerHwnd && IsWindow(btn.ownerHwnd) && btn.callbackMessage >= WM_USER) {
+            SendOwnerTrayLeftCallback(btn, true);
+            if (WaitForAppWakeup(app, pids, 180, woke)) {
+                finishWithWokenHwnd(woke, L"tray-callback-v4");
+                return true;
+            }
+            SendOwnerTrayLeftCallback(btn, false);
+            if (WaitForAppWakeup(app, pids, 180, woke)) {
+                finishWithWokenHwnd(woke, L"tray-callback-v3");
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // 阶段 1：目标图标就在主任务栏托盘（Shell_TrayWnd）上，零闪烁直发左键激活
+    NativeTrayButton taskbarBtn;
+    if (FindMatchingTaskbarTrayButton(app, taskbarBtn)) {
+        if (!tryClickButtonChain(taskbarBtn, nullptr, nullptr, L"taskbar-tray-click")) {
+            LOG(L"TrayBridge: taskbar tray icon clicked but no main window appeared app=%s (skip relaunch)",
+                app.name.c_str());
+        }
+        return;
+    }
+
+    // 阶段 2：目标图标在 Win10 托盘溢出区（NotifyIconOverflowWindow），透明（alpha=1）静默展开并走原生左键激活
+    HWND overflowHost = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
+    HWND xamlHost = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
+    HWND host = overflowHost ? overflowHost : xamlHost;
+    bool matchedNativeButton = false;
+
+    if (host && IsWindow(host)) {
+        const bool wasVisible = IsWindowVisible(host) != FALSE;
+        const LONG_PTR originalEx = GetWindowLongPtrW(host, GWL_EXSTYLE);
+        const bool wasLayered = (originalEx & WS_EX_LAYERED) != 0;
+        COLORREF originalKey = 0;
+        BYTE originalAlpha = 255;
+        DWORD originalFlags = 0;
+        if (wasLayered) {
+            GetLayeredWindowAttributes(host, &originalKey, &originalAlpha, &originalFlags);
+        }
+        RECT originalRect{};
+        GetWindowRect(host, &originalRect);
+
+        bool openedByUs = false;
+        HWND toggleButton = nullptr;
+
+        auto restoreOverflowHost = [&]() {
+            if (!IsWindow(host)) return;
+            if (openedByUs && IsWindowVisible(host)) {
+                ShowWindow(host, SW_HIDE);
+                if (IsWindow(toggleButton)) {
+                    SendMessageW(toggleButton, BM_CLICK, 0, 0);
+                    Sleep(10);
+                    if (IsWindowVisible(host)) ShowWindow(host, SW_HIDE);
+                }
+            }
+            SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
+            if (wasLayered) {
+                SetLayeredWindowAttributes(host, originalKey, originalAlpha, originalFlags);
+            }
+            SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         originalRect.left, originalRect.top, 0, 0,
+                         SWP_NOSIZE | SWP_NOACTIVATE | (wasVisible ? SWP_SHOWWINDOW : 0));
+        };
+
+        if (!wasVisible && overflowHost) {
+            toggleButton = FindOverflowToggleButton();
+            if (toggleButton) {
+                // 展开前先设为 alpha=1，杜绝任何一帧视觉闪现
+                SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx | WS_EX_LAYERED);
+                SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
+                SendMessageW(toggleButton, BM_CLICK, 0, 0);
+                openedByUs = true;
+
+                for (int i = 0; i < 32; ++i) {
+                    std::vector<HWND> tbs;
+                    CollectToolbarsDeep(host, tbs);
+                    if (!tbs.empty()) break;
+                    Sleep(5);
+                }
+                SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx | WS_EX_LAYERED);
+                SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
+            }
+        }
+
+        NativeTrayButton matchBtn;
+        HWND matchHost = nullptr;
+        for (int attempt = 0; attempt < 20; ++attempt) {
+            if (FindMatchingOverflowTrayButton(app, matchBtn, matchHost)) break;
+            if (!openedByUs) break;
+            Sleep(8);
+        }
+
+        if (matchHost && matchBtn.toolbar) {
+            matchedNativeButton = true;
+            auto ensureOverflowOpen = [&]() {
+                if (!overflowHost || !IsWindow(host) || IsWindowVisible(host)) return;
+                if (!toggleButton || !IsWindow(toggleButton)) toggleButton = FindOverflowToggleButton();
+                if (!toggleButton) return;
+                SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx | WS_EX_LAYERED);
+                SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
+                SendMessageW(toggleButton, BM_CLICK, 0, 0);
+                openedByUs = true;
+                Sleep(15);
+                SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx | WS_EX_LAYERED);
+                SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
+            };
+            const bool woken =
+                tryClickButtonChain(matchBtn, matchHost, ensureOverflowOpen, L"overflow-tray-click");
+            restoreOverflowHost();
+            if (!woken) {
+                LOG(L"TrayBridge: overflow tray icon clicked but no main window appeared app=%s (skip relaunch)",
+                    app.name.c_str());
+            }
+            return;
+        }
+        restoreOverflowHost();
+    }
+
+    // 阶段 3：仅在主任务栏与溢出区均未找到原生托盘按钮（例如 Win11 XAML 托盘）时，尝试 UIA Invoke
+    if (!matchedNativeButton) {
+        if ((!app.tooltip.empty() && TrayBridge::InvokeTrayIcon(app.tooltip)) ||
+            (!app.name.empty() && TrayBridge::InvokeTrayIcon(app.name))) {
+            HWND woke = nullptr;
+            if (WaitForAppWakeup(app, pids, 260, woke)) {
+                finishWithWokenHwnd(woke, L"uia-invoke");
+                return;
+            }
+            LOG(L"TrayBridge: activate via UIA invoke app=%s", app.name.c_str());
+            return;
+        }
+
+        // 只有在完全找不到该应用的任何托盘图标（例如进程已退出或 Win11 XAML 下无入口）时，才最后兜底启动 exe；
+        // 避免对已登录且藏在托盘中的微信等软件误启动出未登录新实例！
+        if (!app.exePath.empty()) {
+            LOG(L"TrayBridge: no native tray button found (running=%d), fallback launch app=%s exe=%s",
+                pids.empty() ? 0 : 1, app.name.c_str(), app.exePath.c_str());
+            Launcher::LaunchAsync(app.exePath);
+        }
+    }
 }
 
 }  // namespace
@@ -949,7 +1255,7 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
 }
 
 bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
-    // 1. 优先实时查找该应用所有存活 PID 下已可见或最小化的真实主窗口，直接安全激活
+    // 1. 优先实时查找该应用所有存活 PID 下已可见或最小化的真实主窗口，直接安全激活（<1ms）
     HWND liveHwnd = FindLiveVisibleWindowForApp(app);
     if (!liveHwnd && IsSafeActivatableMainWindow(app.mainHwnd)) {
         liveHwnd = app.mainHwnd;
@@ -959,24 +1265,39 @@ bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
         return Launcher::ActivateWindow(liveHwnd);
     }
 
-    // 2. 应用已隐藏到托盘（无可见/最小化窗口）：尝试通过 UIA 走 Explorer 原生托盘触发
-    if (!app.tooltip.empty() && InvokeTrayIcon(app.tooltip)) {
-        LOG(L"TrayBridge: activate via UIA tooltip app=%s", app.name.c_str());
-        return true;
+    // 2. 应用已隐藏到托盘（无可见/最小化窗口）：
+    //    在后台线程走 Explorer 原生托盘左键单击（按需双击/UIA/标准托盘回调）唤起原运行实例；
+    //    彻底避免：
+    //    (a) 强显隐藏窗口引发应用无响应
+    //    (b) 盲目重新运行 exe 把已登录的微信等软件拉起一个新的未登录实例
+    const ULONGLONG nowMs = GetTickCount64();
+    bool expected = false;
+    if (!g_nativeMenuInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        if (nowMs - g_nativeMenuInFlightSince.load(std::memory_order_relaxed) < 1800) {
+            return true;
+        }
     }
-    if (!app.name.empty() && InvokeTrayIcon(app.name)) {
-        LOG(L"TrayBridge: activate via UIA name app=%s", app.name.c_str());
-        return true;
-    }
+    g_nativeMenuInFlightSince.store(nowMs, std::memory_order_relaxed);
 
-    // 3. 切勿对隐藏（SW_HIDE）窗口从外部强行调用 ShowWindowAsync(SW_RESTORE/SW_SHOW)！
-    //    那样会绕过 Electron/Qt/DirectUI 应用自身的托盘恢复与渲染管线重建（或误显示隐藏辅助窗口），
-    //    概率造成目标应用无响应卡死。改走官方单实例唤起通道（后台异步 ShellExecuteEx）。
-    if (!app.exePath.empty()) {
-        LOG(L"TrayBridge: activate via single-instance launch app=%s exe=%s", app.name.c_str(),
-            app.exePath.c_str());
-        Launcher::LaunchAsync(app.exePath);
+    BackgroundTrayApp appCopy;
+    appCopy.name = app.name;
+    appCopy.pinKey = app.pinKey;
+    appCopy.tooltip = app.tooltip;
+    appCopy.exePath = app.exePath;
+    appCopy.pid = app.pid;
+    appCopy.mainHwnd = app.mainHwnd;
+
+    try {
+        std::thread([appCopy = std::move(appCopy)]() mutable {
+            ActivateHiddenViaNativeTrayWorker(std::move(appCopy));
+        }).detach();
         return true;
+    } catch (...) {
+        g_nativeMenuInFlight.store(false, std::memory_order_release);
+        if (!app.exePath.empty()) {
+            Launcher::LaunchAsync(app.exePath);
+            return true;
+        }
     }
     return false;
 }
