@@ -108,6 +108,7 @@ private:
         int launchHover = -1;
         int launchPressed = -1;
         int launchRefreshTick = 0;
+        ULONGLONG launchDirsStamp = 0;
         std::wstring launchSignature;
         DWORD launchLastClickTick = 0;
         int launchLastClickIndex = -1;
@@ -125,7 +126,7 @@ private:
     void DestroyAllInstances();
     void CreateInstance(const WidgetConfig& cfg);
     void RedrawWidget(WidgetInstance& w);
-    bool RefreshLaunchpadItems(WidgetInstance& w);
+    bool RefreshLaunchpadItems(WidgetInstance& w, bool force = false);
     void RequestLaunchpadIcons(WidgetInstance& w);
     int HitTestLaunchpadItem(const WidgetInstance& w, float lx, float ly) const;
 

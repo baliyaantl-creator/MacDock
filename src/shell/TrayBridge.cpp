@@ -1130,7 +1130,24 @@ IconBitmap TrayBridge::MakeMonochromeMenuIcon(const IconBitmap& src, bool pureWh
 }
 
 std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCount) {
-    // 1. 采集当前系统全部存活进程快照（记录同一可执行文件的全部 PID，适配多进程应用如微信/QQ/Electron）
+    // 1. 先读取已缓存的系统托盘注册表白名单，仅对白名单内进程名调用 OpenProcess，
+    //    省去对系统里 200+ 无关进程/子进程发起冗余内核查询。
+    const auto registeredList = CollectRegisteredTrayPaths();
+    if (registeredList.empty()) return {};
+
+    std::unordered_set<std::wstring> wantedNames;
+    wantedNames.reserve(registeredList.size());
+    for (const auto& registered : registeredList) {
+        if (registered.path.empty()) continue;
+        const std::wstring fn =
+            AppResolver::NormalizeLower(std::filesystem::path(registered.path).filename().wstring());
+        if (!fn.empty() && !IsSystemNoiseProcess(fn)) {
+            wantedNames.insert(fn);
+        }
+    }
+    if (wantedNames.empty()) return {};
+
+    // 2. 采集匹配白名单的存活进程快照（记录同一可执行文件的全部 PID，适配多进程应用如微信/QQ/Electron）
     struct ProcInfo {
         DWORD pid = 0;
         std::vector<DWORD> allPids;
@@ -1138,6 +1155,7 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
     };
     std::unordered_map<std::wstring, ProcInfo> runningByPath;
     std::unordered_map<std::wstring, ProcInfo*> runningByName;
+    std::unordered_set<DWORD> matchedPids;
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap != INVALID_HANDLE_VALUE) {
@@ -1147,7 +1165,7 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
             do {
                 if (pe.th32ProcessID <= 4) continue;
                 const std::wstring nameLower = AppResolver::NormalizeLower(pe.szExeFile);
-                if (IsSystemNoiseProcess(nameLower)) continue;
+                if (wantedNames.find(nameLower) == wantedNames.end()) continue;
 
                 std::wstring fullPath;
                 if (HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID)) {
@@ -1169,6 +1187,7 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
                         info.exePath = fullPath;
                     }
                     info.allPids.push_back(pe.th32ProcessID);
+                    matchedPids.insert(pe.th32ProcessID);
                     runningByName.emplace(nameLower, &info);
                 }
             } while (Process32NextW(snap, &pe));
@@ -1176,29 +1195,34 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
         CloseHandle(snap);
     }
 
-    // 2. 仅采集各 PID 当前真实可见或最小化的主窗口（不再记录隐藏内部窗口，避免误强显导致目标软件卡死）
-    std::unordered_map<DWORD, HWND> pidToMainHwnd;
+    if (matchedPids.empty()) return {};
+
+    // 3. 仅对已命中白名单的 PID 采集真实可见/最小化主窗口（先按 PID 过滤，零无关窗口 DWM ALPC 查询）
+    struct MainHwndCtx {
+        const std::unordered_set<DWORD>* matchedPids = nullptr;
+        std::unordered_map<DWORD, HWND> pidToMainHwnd;
+    } hwCtx{&matchedPids, {}};
+
     EnumWindows(
         [](HWND hwnd, LPARAM lp) -> BOOL {
-            auto* map = reinterpret_cast<std::unordered_map<DWORD, HWND>*>(lp);
-            if (!IsSafeActivatableMainWindow(hwnd)) return TRUE;
+            auto* ctx = reinterpret_cast<MainHwndCtx*>(lp);
             DWORD pid = 0;
             GetWindowThreadProcessId(hwnd, &pid);
-            if (pid == 0) return TRUE;
-            auto it = map->find(pid);
-            if (it == map->end() || (IsIconic(it->second) && !IsIconic(hwnd))) {
-                (*map)[pid] = hwnd;
+            if (pid == 0 || ctx->matchedPids->find(pid) == ctx->matchedPids->end()) return TRUE;
+            if (!IsSafeActivatableMainWindow(hwnd)) return TRUE;
+            auto it = ctx->pidToMainHwnd.find(pid);
+            if (it == ctx->pidToMainHwnd.end() || (IsIconic(it->second) && !IsIconic(hwnd))) {
+                ctx->pidToMainHwnd[pid] = hwnd;
             }
             return TRUE;
         },
-        reinterpret_cast<LPARAM>(&pidToMainHwnd));
+        reinterpret_cast<LPARAM>(&hwCtx));
 
-    // 3. 交叉比对系统登记的托盘应用注册表，锁定所有真实注册了系统托盘的后台运行应用。
-    //    Win11: HKCU\Control Panel\NotifyIconSettings；Win10: TrayNotify\IconStreams（ROT13）。
+    // 4. 交叉比对系统登记的托盘应用注册表，锁定所有真实注册了系统托盘的后台运行应用。
     std::vector<BackgroundTrayApp> result;
     std::unordered_set<std::wstring> seenPaths;
 
-    for (const auto& registered : CollectRegisteredTrayPaths()) {
+    for (const auto& registered : registeredList) {
         const std::wstring& normExe = registered.path;
         if (normExe.empty()) continue;
         const std::wstring normLower = AppResolver::NormalizeLower(normExe);
@@ -1225,7 +1249,7 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
         app.pinKey = ComputeTrayPinKey(pi.exePath);
         app.name = CleanTrayFriendlyName(pi.exePath, registered.tooltip);
         for (DWORD p : pi.allPids) {
-            if (auto hwIt = pidToMainHwnd.find(p); hwIt != pidToMainHwnd.end()) {
+            if (auto hwIt = hwCtx.pidToMainHwnd.find(p); hwIt != hwCtx.pidToMainHwnd.end()) {
                 app.mainHwnd = hwIt->second;
                 app.pid = p;
                 if (!IsIconic(app.mainHwnd)) break;
@@ -1238,13 +1262,10 @@ std::vector<BackgroundTrayApp> TrayBridge::EnumerateBackgroundApps(size_t maxCou
             if (cIt == g_bgIconCache.end()) {
                 CachedBgIcon ci;
                 ci.color = IconExtractor::Extract(pi.exePath, 64);
-                ci.monoWhite = MakeMonochromeMenuIcon(ci.color, true);
-                ci.monoDark = MakeMonochromeMenuIcon(ci.color, false);
                 cIt = g_bgIconCache.emplace(key, std::move(ci)).first;
             }
+            // 菜单栏与托盘抽屉统一使用原始高清彩色图标，跳过无用的两张单色图计算与每 9 秒 ~400KB 深拷贝
             app.colorIcon = cIt->second.color;
-            app.monoWhiteIcon = cIt->second.monoWhite;
-            app.monoDarkIcon = cIt->second.monoDark;
         }
 
         result.push_back(std::move(app));

@@ -267,6 +267,7 @@ void DesktopWidgetsWindow::CreateInstance(const WidgetConfig& cfg) {
 
     UINT tickMs = 2400;
     if (cfg.type == L"clock" || cfg.type == L"pomodoro" || cfg.type == L"music") tickMs = 1000;
+    else if (cfg.type == L"launchpad") tickMs = 12000;
     SetTimer(inst->hwnd, kTimerWidgetTick, tickMs, nullptr);
     m_instances.push_back(std::move(inst));
 }
@@ -309,13 +310,29 @@ void CollectDesktopLaunchItems(const std::wstring& dir, std::vector<DesktopWidge
     FindClose(h);
 }
 
+ULONGLONG QueryDirectoryWriteStamp(const std::wstring& dir) {
+    if (dir.empty()) return 0;
+    WIN32_FILE_ATTRIBUTE_DATA fad{};
+    if (!GetFileAttributesExW(dir.c_str(), GetFileExInfoStandard, &fad)) return 0;
+    return (static_cast<ULONGLONG>(fad.ftLastWriteTime.dwHighDateTime) << 32) |
+           fad.ftLastWriteTime.dwLowDateTime;
+}
+
 }  // namespace
 
-bool DesktopWidgetsWindow::RefreshLaunchpadItems(WidgetInstance& w) {
+bool DesktopWidgetsWindow::RefreshLaunchpadItems(WidgetInstance& w, bool force) {
     if (w.cfg.type != L"launchpad") return false;
 
     if (m_desktopUserDir.empty()) m_desktopUserDir = Str::KnownFolder(FOLDERID_Desktop);
     if (m_desktopPublicDir.empty()) m_desktopPublicDir = Str::KnownFolder(FOLDERID_PublicDesktop);
+
+    // 目录修改时间未变化时直接跳过 FindFirstFileW 遍历与排序，右键手动刷新传 force=true 强制重扫
+    const ULONGLONG dirStamp =
+        QueryDirectoryWriteStamp(m_desktopUserDir) ^ (QueryDirectoryWriteStamp(m_desktopPublicDir) << 1);
+    if (!force && dirStamp != 0 && dirStamp == w.launchDirsStamp && !w.launchSignature.empty()) {
+        return false;
+    }
+    w.launchDirsStamp = dirStamp;
 
     std::vector<DesktopLaunchItem> fresh;
     std::unordered_set<std::wstring> seen;
@@ -1029,9 +1046,7 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
                         needRedraw = true;
                     }
                 } else if (w.cfg.type == L"launchpad") {
-                    if (++w.launchRefreshTick % 5 == 0) {
-                        needRedraw = RefreshLaunchpadItems(w);
-                    }
+                    needRedraw = RefreshLaunchpadItems(w, false);
                 }
                 if (needRedraw) RedrawWidget(w);
             }
@@ -1111,9 +1126,9 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
                     if (id == 4 && wPtr) {
                         BeginEditNote(*wPtr);
                     } else if (id == 5 && wPtr) {
-                        // 手动刷新时重试此前失败的图标。
+                        // 手动刷新时重试此前失败的图标并强制重扫桌面目录。
                         wPtr->launchIconFailed.clear();
-                        RefreshLaunchpadItems(*wPtr);
+                        RefreshLaunchpadItems(*wPtr, true);
                         RedrawWidget(*wPtr);
                     } else if (id == 1 && m_weather) {
                         m_weather->RequestRefresh(m_weatherCity, true);

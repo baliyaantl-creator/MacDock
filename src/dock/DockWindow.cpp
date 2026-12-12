@@ -1258,6 +1258,7 @@ void DockWindow::RefreshTrashIcon(bool hasItems) {
 }
 
 void DockWindow::SyncRunningApps() {
+    m_lastSyncedBgAppsRev = m_menuBar.BackgroundAppsRevision();
     const auto& tracked = m_windowTracker.Apps();
     m_menuBar.SetActiveAppName(m_windowTracker.ForegroundAppName());
     m_stageManager.UpdateApps(tracked);
@@ -1543,6 +1544,16 @@ void DockWindow::DispatchPendingNotifications() {
     }
 }
 
+bool DockWindow::NeedsTrayResidentResync() const {
+    if (m_menuBar.BackgroundAppsRevision() != m_lastSyncedBgAppsRev) return true;
+    for (const auto& item : m_items) {
+        if (item->kind == DockSlotKind::Pinned && item->trayResident && !IsProcessAlive(item->trayPid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void DockWindow::PollBackgroundFeeds() {
     ++m_bgPollTick;
 
@@ -1568,8 +1579,8 @@ void DockWindow::PollBackgroundFeeds() {
         }
     }
 
-    // 4. 托盘驻留状态定期核对（每 ~4.16s）；菜单栏状态由 MenuBarWindow 自身定时器驱动，避免重复刷新。
-    if (m_config.pinnedAppsMoveToRight && (m_bgPollTick % 16 == 0)) {
+    // 4. 托盘驻留状态按需核对（每 ~4.16s 检查版本号与已驻留 PID 存活，无变化时零开销跳过全量 SyncRunningApps）
+    if (m_config.pinnedAppsMoveToRight && (m_bgPollTick % 16 == 0) && NeedsTrayResidentResync()) {
         SyncRunningApps();
     }
 

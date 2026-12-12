@@ -119,6 +119,7 @@ private:
     void RefreshMusicSlotIfChanged();
     void RefreshTrashIcon(bool hasItems);
     void SyncRunningApps();
+    bool NeedsTrayResidentResync() const;
     void CheckOcclusion();
     void CheckMultiMonitorFollow();
     void PollBackgroundFeeds();
@@ -256,6 +257,7 @@ private:
     winrt::com_ptr<IDWriteTextFormat> m_musicLyricFmt;
     std::wstring m_lastMusicSig;
     uint32_t m_lastMusicArtRev = 0;
+    uint64_t m_lastSyncedBgAppsRev = 0;
     int m_bgPollTick = 0;
 
     wuc::ContainerVisual m_dockStage{nullptr};

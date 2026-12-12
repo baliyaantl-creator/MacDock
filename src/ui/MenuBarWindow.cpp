@@ -195,6 +195,7 @@ void MenuBarWindow::RefreshStatus() {
         m_callbacks.getUnreadNotificationCount ? m_callbacks.getUnreadNotificationCount() : 0;
 
     bool bgChanged = false;
+    bool bgPidChanged = false;
     if (m_bgApps.empty() || (++m_bgRefreshCounter % 3 == 0)) {
         auto freshBg = TrayBridge::EnumerateBackgroundApps(64);
         if (freshBg.size() != m_bgApps.size()) {
@@ -205,9 +206,15 @@ void MenuBarWindow::RefreshStatus() {
                     bgChanged = true;
                     break;
                 }
+                if (freshBg[i].pid != m_bgApps[i].pid) {
+                    bgPidChanged = true;
+                }
             }
         }
         m_bgApps = std::move(freshBg);
+        if (bgChanged || bgPidChanged) {
+            ++m_bgAppsRevision;
+        }
     }
 
     const bool changed = bgChanged || (newClock != m_clockText) || (newWifi != m_wifiConnected) ||

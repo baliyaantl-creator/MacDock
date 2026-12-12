@@ -7,36 +7,38 @@ WindowTracker* WindowTracker::s_instance = nullptr;
 
 namespace {
 
-std::wstring QueryProcessExePath(DWORD pid) {
-    if (pid == 0) return {};
+struct CachedProcessInfo {
+    std::wstring exePath;
+    std::wstring exeLower;
+    std::wstring aumid;
+};
+
+// 合并 exePath 与 AUMID 查询到单次 OpenProcess 句柄中，避免每个窗口重复打开/关闭内核进程对象。
+CachedProcessInfo QueryProcessInfo(DWORD pid) {
+    CachedProcessInfo info;
+    if (pid == 0) return info;
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return {};
+    if (!h) return info;
+
     wchar_t buf[MAX_PATH * 2]{};
     DWORD len = ARRAYSIZE(buf);
-    std::wstring out;
     if (QueryFullProcessImageNameW(h, 0, buf, &len) && len > 0) {
-        out.assign(buf, len);
+        info.exePath.assign(buf, len);
+        info.exeLower = AppResolver::NormalizeLower(info.exePath);
     }
-    CloseHandle(h);
-    return out;
-}
 
-std::wstring QueryProcessAumid(DWORD pid) {
-    if (pid == 0) return {};
-    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return {};
-    UINT32 len = 0;
-    std::wstring out;
-    if (GetApplicationUserModelId(h, &len, nullptr) == ERROR_INSUFFICIENT_BUFFER && len > 1) {
-        out.resize(len);
-        if (GetApplicationUserModelId(h, &len, out.data()) == ERROR_SUCCESS) {
-            if (!out.empty() && out.back() == L'\0') out.pop_back();
+    UINT32 aumidLen = 0;
+    if (GetApplicationUserModelId(h, &aumidLen, nullptr) == ERROR_INSUFFICIENT_BUFFER && aumidLen > 1) {
+        info.aumid.resize(aumidLen);
+        if (GetApplicationUserModelId(h, &aumidLen, info.aumid.data()) == ERROR_SUCCESS) {
+            if (!info.aumid.empty() && info.aumid.back() == L'\0') info.aumid.pop_back();
         } else {
-            out.clear();
+            info.aumid.clear();
         }
     }
+
     CloseHandle(h);
-    return out;
+    return info;
 }
 
 bool IsIgnoredWindowClass(const wchar_t* cls) {
@@ -59,7 +61,7 @@ bool IsIgnoredProcessExeLower(const std::wstring& exeLower) {
            name == L"widgets.exe" || name == L"screencapturehost.exe";
 }
 
-bool IsAppWindow(HWND hwnd, DWORD selfPid) {
+bool IsAppWindow(HWND hwnd, DWORD selfPid, DWORD& outPid) {
     if (!IsWindowVisible(hwnd)) return false;
 
     DWORD pid = 0;
@@ -71,11 +73,7 @@ bool IsAppWindow(HWND hwnd, DWORD selfPid) {
     if ((exStyle & WS_EX_NOACTIVATE) != 0 && (exStyle & WS_EX_APPWINDOW) == 0) return false;
     if (GetWindow(hwnd, GW_OWNER) != nullptr && (exStyle & WS_EX_APPWINDOW) == 0) return false;
 
-    DWORD cloaked = 0;
-    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
-        return false;
-    }
-
+    // 先做纯内存类名与空矩形过滤，再调用跨进程 DWM ALPC（DWMWA_CLOAKED），减少大量无效 DWM 查询
     wchar_t cls[128]{};
     GetClassNameW(hwnd, cls, ARRAYSIZE(cls));
     if (IsIgnoredWindowClass(cls)) return false;
@@ -86,40 +84,51 @@ bool IsAppWindow(HWND hwnd, DWORD selfPid) {
             return false;
         }
     }
+
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+
+    outPid = pid;
     return true;
 }
 
 struct EnumContext {
     DWORD selfPid = 0;
     HWND foreground = nullptr;
+    std::unordered_map<DWORD, CachedProcessInfo> procCache;
     std::unordered_map<std::wstring, size_t> indexByKey;
     std::vector<TrackedApp> apps;
+
+    const CachedProcessInfo& GetProcessInfo(DWORD pid) {
+        auto it = procCache.find(pid);
+        if (it != procCache.end()) return it->second;
+        return procCache.emplace(pid, QueryProcessInfo(pid)).first->second;
+    }
 };
 
 BOOL CALLBACK EnumTopWindowProc(HWND hwnd, LPARAM lParam) {
     auto* ctx = reinterpret_cast<EnumContext*>(lParam);
-    if (!IsAppWindow(hwnd, ctx->selfPid)) return TRUE;
-
     DWORD pid = 0;
-    GetWindowThreadProcessId(hwnd, &pid);
+    if (!IsAppWindow(hwnd, ctx->selfPid, pid)) return TRUE;
 
-    std::wstring exePath = QueryProcessExePath(pid);
-    std::wstring exeLower = AppResolver::NormalizeLower(exePath);
-    std::wstring aumid = QueryProcessAumid(pid);
-
-    if (exeLower.size() >= 24 &&
-        exeLower.compare(exeLower.size() - 24, 24, L"applicationframehost.exe") == 0) {
+    const CachedProcessInfo* proc = &ctx->GetProcessInfo(pid);
+    if (proc->exeLower.size() >= 24 &&
+        proc->exeLower.compare(proc->exeLower.size() - 24, 24, L"applicationframehost.exe") == 0) {
         HWND coreChild = FindWindowExW(hwnd, nullptr, L"Windows.UI.Core.CoreWindow", nullptr);
         if (!coreChild) return TRUE;
         DWORD childPid = 0;
         GetWindowThreadProcessId(coreChild, &childPid);
         if (childPid != 0 && childPid != pid) {
             pid = childPid;
-            exePath = QueryProcessExePath(childPid);
-            exeLower = AppResolver::NormalizeLower(exePath);
-            aumid = QueryProcessAumid(childPid);
+            proc = &ctx->GetProcessInfo(childPid);
         }
     }
+
+    const std::wstring& exePath = proc->exePath;
+    const std::wstring& exeLower = proc->exeLower;
+    const std::wstring& aumid = proc->aumid;
 
     if (IsIgnoredProcessExeLower(exeLower)) return TRUE;
     if (exeLower.empty() && aumid.empty()) return TRUE;

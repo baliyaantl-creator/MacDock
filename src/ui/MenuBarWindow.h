@@ -64,6 +64,7 @@ public:
     bool HasRealUserAvatar() const { return !m_userProfile.avatarBitmap.Empty(); }
     size_t BackgroundAppCount() const { return m_bgApps.size(); }
     const std::vector<BackgroundTrayApp>& BackgroundApps() const { return m_bgApps; }
+    uint64_t BackgroundAppsRevision() const { return m_bgAppsRevision; }
     const std::wstring& UserDisplayName() const { return m_userProfile.displayName; }
     HWND Hwnd() const { return m_hwnd; }
     int HeightPx() const { return m_heightPx; }
@@ -146,6 +147,7 @@ private:
     int m_bgRefreshCounter = 0;
     bool m_trayCollapsed = false;
     size_t m_hiddenBgCount = 0;
+    uint64_t m_bgAppsRevision = 0;
     std::vector<std::wstring> m_pinnedTrayApps;
     std::vector<BackgroundTrayApp> m_bgApps;
 
