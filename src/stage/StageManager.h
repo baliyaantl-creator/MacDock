@@ -32,6 +32,8 @@ public:
     void ApplyTheme(const Theme& theme);
     void UpdateApps(const std::vector<TrackedApp>& apps);
     void ActivateAppGroup(const std::wstring& appKey, bool addToStage = false);
+    // 供外部（例如 Dock 栏拖放悬停切窗）在拖放期间安全切换目标舞台，暂不最小化源窗口以免中断 DoDragDrop。
+    void ActivateAppGroupForDrag(const std::wstring& appKey, bool addToStage = false);
     void CheckAutoHide();
     void RestoreAllManagedWindows();
 
@@ -75,7 +77,8 @@ private:
     void HandleStripDragOver(POINT screenPt);
     void HandleStripDragLeave();
     void StepDragHoverAt(int hit, POINT screenPt);
-    void ActivateAppGroupForDrag(const std::wstring& appKey, bool addToStage, POINT screenPt);
+    void ActivateAppGroupForDragInternal(const std::wstring& appKey, bool addToStage, POINT screenPt,
+                                         bool fromStrip);
     void OnDragHoverTimer();
     void OnDragFinishTimer();
     void EnsureDragHoverTimer(bool active);

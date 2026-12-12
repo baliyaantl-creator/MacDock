@@ -2175,49 +2175,216 @@ void DockWindow::RevokeExternalDropTarget() {
     }
 }
 
-DWORD DockWindow::HandleExternalDragOver(POINT screenPt, const std::vector<std::wstring>& paths) {
-    if (paths.empty()) return DROPEFFECT_NONE;
+bool DockWindow::CanExternalDragSwitchItem(size_t index, bool hasFilePaths) const {
+    if (index >= m_items.size()) return false;
+    const auto& item = *m_items[index];
+    if (IsHiddenForRunning(item)) return false;
+    // 右侧已打开的应用（Recent，包含 pinnedAppsMoveToRight 移至右侧的已打开固定应用）及最小化窗口缩略图
+    if (item.kind == DockSlotKind::Recent && !item.windows.empty()) return true;
+    if (item.kind == DockSlotKind::Minimized && item.minimizedHwnd && IsWindow(item.minimizedHwnd)) {
+        return true;
+    }
+    // 拖拽非文件对象（如文本/网页图片）时无法固定到 Dock，左侧已打开的固定应用也支持悬停切窗
+    if (!hasFilePaths && item.kind == DockSlotKind::Pinned && !item.windows.empty()) return true;
+    return false;
+}
 
+bool DockWindow::IsPointerInPinnedDropZone(float dipX, float dipY) const {
+    const bool vertical = (DockLayout::ParseOrientation(m_config.dockPosition) != DockOrientation::Bottom);
+    const float axis = vertical ? dipY : dipX;
+    for (size_t i = 0; i < m_items.size() && i < m_layout.items.size(); ++i) {
+        if (m_items[i]->kind == DockSlotKind::Separator) {
+            const float sepCenter = vertical ? m_layout.items[i].centerY : m_layout.items[i].centerX;
+            return axis <= sepCenter;
+        }
+    }
+    // 无分割线时：仅当落在固定槽位范围内才触发插入固定
+    const size_t firstPin = FirstPinnedIndex();
+    const size_t pinCount = PinnedCount();
+    if (pinCount == 0) return true;
+    const size_t lastPin = firstPin + pinCount - 1;
+    if (lastPin < m_layout.items.size()) {
+        const auto& l = m_layout.items[lastPin];
+        const float endEdge = (vertical ? (l.y + l.height) : (l.x + l.width)) + 16.0f;
+        return axis <= endEdge;
+    }
+    return false;
+}
+
+std::wstring DockWindow::DragSwitchKeyForItem(size_t index) const {
+    if (index >= m_items.size()) return {};
+    const auto& item = *m_items[index];
+    if (item.kind == DockSlotKind::Minimized && item.minimizedHwnd) {
+        return L"min:" + std::to_wstring(reinterpret_cast<uintptr_t>(item.minimizedHwnd));
+    }
+    if (!item.recentKey.empty()) return L"recent:" + item.recentKey;
+    if (!item.identity.exePathLower.empty()) return L"exe:" + item.identity.exePathLower;
+    if (!item.config.target.empty()) return L"tgt:" + AppResolver::NormalizeLower(item.config.target);
+    return L"idx:" + std::to_wstring(index);
+}
+
+void DockWindow::StepExternalDragHoverSwitch() {
+    if (!m_extDropActive || !m_extDropOverSwitchTarget || m_extDragSwitchIdx < 0 ||
+        !CanExternalDragSwitchItem(static_cast<size_t>(m_extDragSwitchIdx), m_extDropHasFilePaths)) {
+        m_extDropOverSwitchTarget = false;
+        m_extDragSwitchIdx = -1;
+        m_extDragSwitchProgress = 0.0f;
+        m_extDragHover.Reset();
+        return;
+    }
+
+    const std::wstring hitKey = DragSwitchKeyForItem(static_cast<size_t>(m_extDragSwitchIdx));
+    const ULONGLONG now = GetTickCount64();
+    const std::wstring switchKey = m_extDragHover.Update(hitKey, now);
+    if (!switchKey.empty()) {
+        m_extDragSwitchProgress = 0.0f;
+        ActivateDockItemForDrag(static_cast<size_t>(m_extDragSwitchIdx));
+        // 屏蔽当前图标直到鼠标移到其他图标或移出 Dock，避免原地反复触发
+        m_extDragHover.MarkSwitched(switchKey, now, 900);
+        return;
+    }
+    m_extDragSwitchProgress = m_extDragHover.Progress(now);
+}
+
+void DockWindow::ActivateDockItemForDrag(size_t index) {
+    if (index >= m_items.size()) return;
+    auto& item = *m_items[index];
+
+    LOG(L"Dock: drag-hover switch -> %s (kind=%d)", item.config.name.c_str(),
+        static_cast<int>(item.kind));
+
+    if (item.kind == DockSlotKind::Minimized) {
+        if (item.minimizedHwnd && IsWindow(item.minimizedHwnd)) {
+            Launcher::ActivateWindow(item.minimizedHwnd);
+            if (GetForegroundWindow() != item.minimizedHwnd) {
+                SetWindowPos(item.minimizedHwnd, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        }
+    } else if (!item.windows.empty()) {
+        const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (m_config.stageManagerEnabled && !item.recentKey.empty()) {
+            // 台前调度开启时走拖放安全切窗通道，拖放期间暂不最小化源窗口以免中断 DoDragDrop
+            m_stageManager.ActivateAppGroupForDrag(item.recentKey, shiftHeld);
+        } else {
+            HWND targetHwnd = nullptr;
+            for (const auto& w : item.windows) {
+                if (w.hwnd && IsWindow(w.hwnd)) {
+                    if (!targetHwnd || (!w.minimized && IsIconic(targetHwnd))) {
+                        targetHwnd = w.hwnd;
+                    }
+                }
+            }
+            if (targetHwnd) {
+                Launcher::ActivateWindow(targetHwnd);
+                if (GetForegroundWindow() != targetHwnd) {
+                    SetWindowPos(targetHwnd, HWND_TOP, 0, 0, 0, 0,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
+            }
+        }
+    }
+
+    if (m_config.enableBounce && item.bouncesRemaining == 0) {
+        item.bouncesRemaining = 1;
+        item.bounceElapsed = 0.0f;
+    }
+    Wake();
+}
+
+DWORD DockWindow::HandleExternalDragOver(POINT screenPt, const std::vector<std::wstring>& paths) {
+    const bool hasFilePaths = !paths.empty();
     const float dipX = static_cast<float>(screenPt.x - m_windowLeftPx) / m_dpiScale;
     const float dipY = static_cast<float>(screenPt.y - m_windowTopPx) / m_dpiScale;
     m_pointerDipX = dipX;
     m_pointerDipY = dipY;
     m_pointerInside = true;
     m_extDropActive = true;
+    m_extDropHasFilePaths = hasFilePaths;
     m_revealActive = true;
-    m_tooltip.HideImmediately();
+    m_postLaunchHide = false;
     m_preview.Hide();
     m_musicPopup.Hide();
 
-    const int hit = DockLayout::HitTest(m_layout, dipX, dipY);
-    const int trashIdx = FindTrashIndex();
-    if (trashIdx >= 0 && hit == trashIdx) {
-        m_extDropOverTrash = true;
+    // 若 Dock 正在从智能隐藏状态滑出，先保持唤醒但不急于误触发切窗或固定间隙
+    if (m_hideProgress.value >= 0.25f) {
+        m_extDropOverTrash = false;
+        m_extDropOverSwitchTarget = false;
+        m_extDragSwitchIdx = -1;
+        m_extDragSwitchProgress = 0.0f;
         m_insertGapSlot = -1;
         m_insertGapWidth.target = 0.0f;
+        Wake();
+        return DROPEFFECT_NONE;
+    }
+
+    const int hit = DockLayout::HitTest(m_layout, dipX, dipY);
+    const int trashIdx = FindTrashIndex();
+    if (hasFilePaths && trashIdx >= 0 && hit == trashIdx) {
+        m_extDropOverTrash = true;
+        m_extDropOverSwitchTarget = false;
+        m_extDragSwitchIdx = -1;
+        m_extDragSwitchProgress = 0.0f;
+        m_extDragHover.Reset();
+        m_insertGapSlot = -1;
+        m_insertGapWidth.target = 0.0f;
+        m_tooltip.HideImmediately();
         Wake();
         return DROPEFFECT_MOVE;
     }
 
+    // 悬停在 Dock 右侧已打开的应用（或最小化窗口）上：蓄力 420ms 自动切换到对应窗口
+    if (hit >= 0 && CanExternalDragSwitchItem(static_cast<size_t>(hit), hasFilePaths)) {
+        m_extDropOverTrash = false;
+        m_extDropOverSwitchTarget = true;
+        m_extDragSwitchIdx = hit;
+        m_insertGapSlot = -1;
+        m_insertGapWidth.target = 0.0f;
+        StepExternalDragHoverSwitch();
+        Wake();
+        return DROPEFFECT_NONE;
+    }
+
     m_extDropOverTrash = false;
-    const bool vertical = (DockLayout::ParseOrientation(m_config.dockPosition) != DockOrientation::Bottom);
-    m_insertGapSlot = DockLayout::ComputeDragInsertSlot(m_layout, vertical ? dipY : dipX, PinnedCount());
-    m_insertGapWidth.target = m_config.iconSize + m_config.iconSpacing;
+    m_extDropOverSwitchTarget = false;
+    m_extDragSwitchIdx = -1;
+    m_extDragSwitchProgress = 0.0f;
+    m_extDragHover.Reset();
+    m_tooltip.HideImmediately();
+
+    if (hasFilePaths && IsPointerInPinnedDropZone(dipX, dipY)) {
+        const bool vertical =
+            (DockLayout::ParseOrientation(m_config.dockPosition) != DockOrientation::Bottom);
+        m_insertGapSlot = DockLayout::ComputeDragInsertSlot(m_layout, vertical ? dipY : dipX, PinnedCount());
+        m_insertGapWidth.target = m_config.iconSize + m_config.iconSpacing;
+        Wake();
+        return DROPEFFECT_COPY;
+    }
+
+    m_insertGapSlot = -1;
+    m_insertGapWidth.target = 0.0f;
     Wake();
-    return DROPEFFECT_COPY;
+    return DROPEFFECT_NONE;
 }
 
 void DockWindow::HandleExternalDragLeave() {
     m_extDropActive = false;
     m_extDropOverTrash = false;
+    m_extDropOverSwitchTarget = false;
+    m_extDropHasFilePaths = false;
+    m_extDragSwitchIdx = -1;
+    m_extDragSwitchProgress = 0.0f;
+    m_extDragHover.Reset();
     m_pointerInside = false;
     m_insertGapWidth.target = 0.0f;
     m_insertGapSlot = -1;
+    m_tooltip.HideImmediately();
     Wake();
 }
 
 void DockWindow::HandleExternalDrop(POINT, const std::vector<std::wstring>& paths) {
     const bool dropToTrash = m_extDropOverTrash;
+    const bool allowPinDrop = !dropToTrash && !m_extDropOverSwitchTarget && m_insertGapSlot >= 0;
     const int firstPin = static_cast<int>(FirstPinnedIndex());
     const int maxPin = firstPin + static_cast<int>(PinnedCount());
     const int insertAt = std::clamp(m_insertGapSlot, firstPin, maxPin);
@@ -2229,6 +2396,7 @@ void DockWindow::HandleExternalDrop(POINT, const std::vector<std::wstring>& path
         Launcher::MoveFilesToRecycleBin(paths, m_renderHwnd);
         return;
     }
+    if (!allowPinDrop) return;
 
     const int extractPx = mathx::Clamp(
         static_cast<int>(std::ceil(m_config.iconSize * m_config.magnification * m_dpiScale)), 128, 256);
@@ -3138,7 +3306,29 @@ bool DockWindow::Step(float dt) {
         centers = DockLayout::ComputeRestCenters(kinds, m_config, customWidths);
     }
 
+    // 兜底：若外部拖放期间鼠标左右键均已释放，及时清理拖放态（防极少数应用漏发 DragLeave）
+    if (m_extDropActive &&
+        ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0) &&
+        ((GetAsyncKeyState(VK_RBUTTON) & 0x8000) == 0)) {
+        HandleExternalDragLeave();
+    }
+
     const bool dockVisibleForHover = m_hideProgress.value < 0.25f;
+    if (m_extDropActive && dockVisibleForHover && !m_extDropOverTrash) {
+        if (!m_extDropOverSwitchTarget && m_insertGapSlot < 0) {
+            const int curHit = DockLayout::HitTest(m_layout, m_pointerDipX, m_pointerDipY);
+            if (curHit >= 0 && CanExternalDragSwitchItem(static_cast<size_t>(curHit), m_extDropHasFilePaths)) {
+                m_extDropOverSwitchTarget = true;
+                m_extDragSwitchIdx = curHit;
+            }
+        }
+        if (m_extDropOverSwitchTarget) {
+            StepExternalDragHoverSwitch();
+            if (!m_extDragHover.hoverKey.empty() || GetTickCount64() < m_extDragHover.cooldownUntilMs) {
+                animating = true;
+            }
+        }
+    }
     const bool insideIcons =
         dockVisibleForHover && (m_dragPhase != DragPhase::Active) && !m_contextMenu.IsVisible() &&
         m_pointerInside && m_pointerDipY >= m_layout.interactiveTop - 16.0f &&
@@ -3154,6 +3344,10 @@ bool DockWindow::Step(float dt) {
         if (trashIdx >= 0 && static_cast<size_t>(trashIdx) < targets.size()) {
             targets[trashIdx] = std::max(targets[trashIdx], std::min(1.8f, m_config.magnification));
         }
+    } else if (m_extDropActive && m_extDropOverSwitchTarget && m_extDragSwitchIdx >= 0 &&
+               static_cast<size_t>(m_extDragSwitchIdx) < targets.size()) {
+        targets[m_extDragSwitchIdx] =
+            std::max(targets[m_extDragSwitchIdx], std::min(1.8f, m_config.magnification));
     }
 
     const SpringParams scaleParams =
@@ -3207,13 +3401,19 @@ bool DockWindow::Step(float dt) {
         inputs[i].scale = std::max(0.5f, item.scale.value);
         inputs[i].appearance = item.appearance.value;
         inputs[i].shiftX = item.shiftX.value;
-        inputs[i].jumpOffset = bounce.jumpY;
+        const float dragLift =
+            (m_extDropActive && m_extDropOverSwitchTarget && static_cast<int>(i) == m_extDragSwitchIdx)
+                ? (m_extDragSwitchProgress * 8.0f)
+                : 0.0f;
+        inputs[i].jumpOffset = bounce.jumpY + dragLift;
         inputs[i].squashX = bounce.scaleX;
         inputs[i].squashY = bounce.scaleY;
         inputs[i].customWidth = customWidths[i];
     }
 
-    const bool gapActive = (m_dragPhase == DragPhase::Active) || (m_extDropActive && !m_extDropOverTrash);
+    const bool gapActive = (m_dragPhase == DragPhase::Active) ||
+                           (m_extDropActive && !m_extDropOverTrash && !m_extDropOverSwitchTarget &&
+                            m_insertGapSlot >= 0);
     if (gapActive || m_insertGapWidth.value > 0.05f) {
         if (!gapActive) m_insertGapWidth.target = 0.0f;
         animating |= m_insertGapWidth.Step(dt, shiftParams, 0.05f);
@@ -3270,7 +3470,15 @@ bool DockWindow::Step(float dt) {
 
     const bool isMusicHover = (hoverIdx >= 0 && static_cast<size_t>(hoverIdx) < m_items.size() &&
                                m_items[hoverIdx]->kind == DockSlotKind::Music);
-    if (m_config.enableTooltip && hoverIdx >= 0 && !m_preview.IsVisible() && !m_musicPopup.IsVisible() &&
+    if (m_config.enableTooltip && m_extDropActive && m_extDropOverSwitchTarget && dockVisibleForHover &&
+        m_extDragSwitchIdx >= 0 && static_cast<size_t>(m_extDragSwitchIdx) < m_items.size() &&
+        static_cast<size_t>(m_extDragSwitchIdx) < m_layout.items.size()) {
+        const auto& item = *m_items[m_extDragSwitchIdx];
+        const auto& lay = m_layout.items[m_extDragSwitchIdx];
+        const std::wstring tipText =
+            (m_extDragSwitchProgress > 0.01f) ? (L"切换至 " + item.config.name) : item.config.name;
+        m_tooltip.SetTarget(true, tipText, lay.centerX, lay.y, m_containerDipW, 0);
+    } else if (m_config.enableTooltip && hoverIdx >= 0 && !m_preview.IsVisible() && !m_musicPopup.IsVisible() &&
         !isMusicHover && static_cast<size_t>(hoverIdx) < m_items.size() &&
         static_cast<size_t>(hoverIdx) < m_layout.items.size()) {
         const auto& item = *m_items[hoverIdx];
@@ -3755,8 +3963,14 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
                             BeginHideAfterLaunch();
                         }
                     } else {
-                        // ShellExecuteEx/UWP 激活放在后台线程，避免目标应用启动缓慢或无响应时冻结 Dock。
-                        Launcher::LaunchAsync(item.config.target, item.config.args);
+                        // 若该固定应用其实已在后台系统托盘运行（例如微信/QQ关闭到托盘），
+                        // 优先通过 Explorer 原生托盘点击唤醒已登录原实例，避免重复启动 exe 拉起未登录新窗口；
+                        // 否则委托 explorer.exe 启动（保留 .lnk 自身工作目录与参数）。
+                        const std::wstring resolvedExe =
+                            !item.identity.exePathLower.empty() ? item.identity.exePathLower
+                                                                : item.identity.exeNameLower;
+                        TrayBridge::ActivateRunningTrayOrLaunchAsync(resolvedExe, item.config.name,
+                                                                     item.config.target, item.config.args);
                         BeginHideAfterLaunch();
                         if (m_config.enableBounce) {
                             item.bouncesRemaining = 4;

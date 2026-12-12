@@ -828,7 +828,8 @@ bool FindMatchingOverflowTrayButton(const BackgroundTrayApp& app, NativeTrayButt
     return true;
 }
 
-void ActivateHiddenViaNativeTrayWorker(BackgroundTrayApp app) {
+void ActivateHiddenViaNativeTrayWorker(BackgroundTrayApp app, std::wstring fallbackTarget = L"",
+                                       std::wstring fallbackArgs = L"") {
     struct Guard {
         ~Guard() { g_nativeMenuInFlight.store(false, std::memory_order_release); }
     } guard;
@@ -1021,12 +1022,13 @@ void ActivateHiddenViaNativeTrayWorker(BackgroundTrayApp app) {
             return;
         }
 
-        // 只有在完全找不到该应用的任何托盘图标（例如进程已退出或 Win11 XAML 下无入口）时，才最后兜底启动 exe；
+        // 只有在完全找不到该应用的任何托盘图标（例如进程已退出或无托盘图标的后台进程）时，才最后兜底启动；
         // 避免对已登录且藏在托盘中的微信等软件误启动出未登录新实例！
-        if (!app.exePath.empty()) {
-            LOG(L"TrayBridge: no native tray button found (running=%d), fallback launch app=%s exe=%s",
-                pids.empty() ? 0 : 1, app.name.c_str(), app.exePath.c_str());
-            Launcher::LaunchAsync(app.exePath);
+        const std::wstring launchTarget = !fallbackTarget.empty() ? fallbackTarget : app.exePath;
+        if (!launchTarget.empty()) {
+            LOG(L"TrayBridge: no native tray button found (running=%d), fallback launch app=%s target=%s",
+                pids.empty() ? 0 : 1, app.name.c_str(), launchTarget.c_str());
+            Launcher::Launch(launchTarget, fallbackArgs);
         }
     }
 }
@@ -1300,6 +1302,58 @@ bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
         }
     }
     return false;
+}
+
+void TrayBridge::ActivateRunningTrayOrLaunchAsync(const std::wstring& resolvedExePath,
+                                                  const std::wstring& displayName,
+                                                  const std::wstring& fallbackTarget,
+                                                  const std::wstring& fallbackArgs) {
+    const std::wstring exeLower = AppResolver::NormalizeLower(resolvedExePath);
+    const std::wstring fileNameLower =
+        exeLower.empty() ? L"" : AppResolver::NormalizeLower(std::filesystem::path(exeLower).filename().wstring());
+
+    // 资源管理器（访达）、UWP shell: URI 或非可执行文件直接走常规启动，不走托盘探测
+    if (exeLower.empty() || fileNameLower == L"explorer.exe" ||
+        _wcsnicmp(fallbackTarget.c_str(), L"shell:", 6) == 0) {
+        Launcher::LaunchAsync(fallbackTarget, fallbackArgs);
+        return;
+    }
+
+    BackgroundTrayApp probe;
+    probe.name = displayName;
+    probe.exePath = resolvedExePath;
+    const auto pids = CollectAppPids(probe);
+    if (pids.empty()) {
+        Launcher::LaunchAsync(fallbackTarget, fallbackArgs);
+        return;
+    }
+
+    // 进程确实存活：若其实已有可见/最小化窗口（WindowTracker 尚未刷新），直接置顶激活
+    if (HWND live = FindLiveVisibleWindowForApp(probe, &pids)) {
+        LOG(L"TrayBridge: dock click activated live hwnd=%p app=%s", live, displayName.c_str());
+        Launcher::ActivateWindow(live);
+        return;
+    }
+
+    probe.pid = *pids.begin();
+    const ULONGLONG nowMs = GetTickCount64();
+    bool expected = false;
+    if (!g_nativeMenuInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        if (nowMs - g_nativeMenuInFlightSince.load(std::memory_order_relaxed) < 1800) {
+            return;
+        }
+    }
+    g_nativeMenuInFlightSince.store(nowMs, std::memory_order_relaxed);
+
+    try {
+        std::thread([probe = std::move(probe), fallbackTarget, fallbackArgs]() mutable {
+            ActivateHiddenViaNativeTrayWorker(std::move(probe), std::move(fallbackTarget),
+                                              std::move(fallbackArgs));
+        }).detach();
+    } catch (...) {
+        g_nativeMenuInFlight.store(false, std::memory_order_release);
+        Launcher::LaunchAsync(fallbackTarget, fallbackArgs);
+    }
 }
 
 std::vector<TrayIconEntry> TrayBridge::EnumerateTrayIcons() {

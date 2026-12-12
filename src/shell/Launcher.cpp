@@ -1,11 +1,23 @@
 #include "pch.h"
 
+#include <exdisp.h>
+#include <shldisp.h>
+
 #include "core/Log.h"
 #include "core/StringUtil.h"
 #include "shell/AppResolver.h"
 #include "shell/Launcher.h"
 
 namespace {
+
+std::mutex g_launchDebounceMutex;
+std::unordered_map<std::wstring, ULONGLONG> g_recentLaunchMs;
+
+bool IsShortcutFile(const std::wstring& path) {
+    if (path.size() < 4) return false;
+    const std::wstring ext = AppResolver::NormalizeLower(path.substr(path.size() - 4));
+    return ext == L".lnk" || ext == L".url";
+}
 
 bool TryShellExecute(const std::wstring& file, const std::wstring& args, const std::wstring& workDir,
                      const wchar_t* verb) {
@@ -18,6 +30,89 @@ bool TryShellExecute(const std::wstring& file, const std::wstring& args, const s
     sei.lpDirectory = workDir.empty() ? nullptr : workDir.c_str();
     sei.nShow = SW_SHOWNORMAL;
     return ShellExecuteExW(&sei) != FALSE;
+}
+
+// 委托给当前桌面 explorer.exe 启动（IShellDispatch2::ShellExecute）：
+// 1. 子进程父进程为 explorer.exe，自动继承桌面最新实时环境变量与正常用户会话上下文；
+// 2. 避免继承 MacDock 开机早期固化的环境变量块、工作目录或 manifest 上下文导致应用掉登录；
+// 3. 对 .lnk 传空 workDir，完整保留快捷方式自身的 WorkingDirectory 与启动参数。
+bool TryShellExecuteViaExplorer(const std::wstring& file, const std::wstring& args,
+                                const std::wstring& workDir) {
+    winrt::com_ptr<IShellWindows> shellWindows;
+    if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
+                                IID_PPV_ARGS(shellWindows.put()))) ||
+        !shellWindows) {
+        return false;
+    }
+
+    VARIANT vEmpty{};
+    VariantInit(&vEmpty);
+    long hwndDesk = 0;
+    winrt::com_ptr<IDispatch> deskDisp;
+    if (FAILED(shellWindows->FindWindowSW(&vEmpty, &vEmpty, SWC_DESKTOP, &hwndDesk,
+                                          SWFO_NEEDDISPATCH, deskDisp.put())) ||
+        !deskDisp) {
+        return false;
+    }
+
+    winrt::com_ptr<IServiceProvider> sp;
+    if (FAILED(deskDisp->QueryInterface(IID_PPV_ARGS(sp.put()))) || !sp) return false;
+
+    winrt::com_ptr<IShellBrowser> browser;
+    if (FAILED(sp->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(browser.put()))) || !browser) {
+        return false;
+    }
+
+    winrt::com_ptr<IShellView> view;
+    if (FAILED(browser->QueryActiveShellView(view.put())) || !view) return false;
+
+    winrt::com_ptr<IDispatch> bgDisp;
+    if (FAILED(view->GetItemObject(SVGIO_BACKGROUND, IID_PPV_ARGS(bgDisp.put()))) || !bgDisp) {
+        return false;
+    }
+
+    winrt::com_ptr<IShellFolderViewDual> folderView;
+    if (FAILED(bgDisp->QueryInterface(IID_PPV_ARGS(folderView.put()))) || !folderView) return false;
+
+    winrt::com_ptr<IDispatch> appDisp;
+    if (FAILED(folderView->get_Application(appDisp.put())) || !appDisp) return false;
+
+    winrt::com_ptr<IShellDispatch2> shellDisp;
+    if (FAILED(appDisp->QueryInterface(IID_PPV_ARGS(shellDisp.put()))) || !shellDisp) return false;
+
+    BSTR bFile = SysAllocString(file.c_str());
+    if (!bFile) return false;
+
+    VARIANT vArgs{};
+    VariantInit(&vArgs);
+    if (!args.empty()) {
+        vArgs.vt = VT_BSTR;
+        vArgs.bstrVal = SysAllocString(args.c_str());
+    }
+
+    VARIANT vDir{};
+    VariantInit(&vDir);
+    if (!workDir.empty()) {
+        vDir.vt = VT_BSTR;
+        vDir.bstrVal = SysAllocString(workDir.c_str());
+    }
+
+    VARIANT vOp{};
+    VariantInit(&vOp);
+
+    VARIANT vShow{};
+    VariantInit(&vShow);
+    vShow.vt = VT_I4;
+    vShow.lVal = SW_SHOWNORMAL;
+
+    const HRESULT hr = shellDisp->ShellExecute(bFile, vArgs, vDir, vOp, vShow);
+
+    SysFreeString(bFile);
+    VariantClear(&vArgs);
+    VariantClear(&vDir);
+    VariantClear(&vOp);
+    VariantClear(&vShow);
+    return SUCCEEDED(hr);
 }
 
 bool TryActivateUwpAumid(const std::wstring& aumid) {
@@ -191,21 +286,35 @@ void RestoreWindowPreservingState(HWND hwnd) {
 bool Launcher::Launch(const std::wstring& target, const std::wstring& args) {
     if (target.empty()) return false;
     const std::wstring expanded = Str::ExpandEnv(target);
-    const std::wstring workDir = Str::ParentDirectory(expanded);
+    // 绝不覆盖 .lnk / .url 快捷方式自身配置的工作目录（否则会把 Antigravity.lnk 等工作目录强改成 Desktop！）
+    const bool shortcut = IsShortcutFile(expanded);
+    const std::wstring workDir = shortcut ? L"" : Str::ParentDirectory(expanded);
 
     // UWP / 商店应用必须优先走 IApplicationActivationManager：
     // ShellExecuteEx 对 shell:AppsFolder\ 经常“返回成功但应用并未启动”，
     // 且激活过程中可能长时间阻塞（点击 Dock 图标表现为没反应/卡死）。
     if (_wcsnicmp(expanded.c_str(), L"shell:AppsFolder\\", 17) == 0) {
         if (TryActivateUwpAumid(expanded.substr(17))) {
+            LOG(L"Launcher: launched UWP %s", expanded.c_str());
             return true;
         }
     }
 
+    // 普通本地文件/快捷方式优先委托给桌面 explorer.exe 启动，完全对齐桌面双击的会话与环境变量上下文
+    const bool isShellUri = (_wcsnicmp(expanded.c_str(), L"shell:", 6) == 0) ||
+                            (expanded.find(L"://") != std::wstring::npos);
+    const bool pathExists = !isShellUri && (GetFileAttributesW(expanded.c_str()) != INVALID_FILE_ATTRIBUTES);
+    if ((pathExists || isShellUri) && TryShellExecuteViaExplorer(expanded, args, workDir)) {
+        LOG(L"Launcher: launched via Explorer target=%s shortcut=%d", expanded.c_str(), shortcut ? 1 : 0);
+        return true;
+    }
+
     if (TryShellExecute(expanded, args, workDir, nullptr)) {
+        LOG(L"Launcher: launched via ShellExecuteEx target=%s", expanded.c_str());
         return true;
     }
     if (TryShellExecute(expanded, args, workDir, L"open")) {
+        LOG(L"Launcher: launched via ShellExecuteEx(open) target=%s", expanded.c_str());
         return true;
     }
     if (_wcsnicmp(expanded.c_str(), L"shell:AppsFolder\\", 17) == 0) {
@@ -223,9 +332,29 @@ bool Launcher::Launch(const std::wstring& target, const std::wstring& args) {
 
 void Launcher::LaunchAsync(const std::wstring& target, const std::wstring& args) {
     if (target.empty()) return;
+
+    // 1.5s 同目标启动防连点：开机或磁盘繁忙时避免手抖连点同时拉起两个 Electron 主进程竞争配置/登录锁
+    {
+        const std::wstring key = AppResolver::NormalizeLower(target) + L"|" + args;
+        const ULONGLONG now = GetTickCount64();
+        std::lock_guard<std::mutex> lock(g_launchDebounceMutex);
+        auto it = g_recentLaunchMs.find(key);
+        if (it != g_recentLaunchMs.end() && now - it->second < 1500) {
+            LOG(L"Launcher: debounced duplicate launch target=%s", target.c_str());
+            return;
+        }
+        g_recentLaunchMs[key] = now;
+        if (g_recentLaunchMs.size() > 64) {
+            for (auto p = g_recentLaunchMs.begin(); p != g_recentLaunchMs.end();) {
+                if (now - p->second > 10000) p = g_recentLaunchMs.erase(p);
+                else ++p;
+            }
+        }
+    }
+
     try {
         std::thread([target, args]() {
-            // UWP 激活与部分 Shell 扩展需要本线程初始化 COM。
+            // UWP 激活与 IShellWindows 桌面委托启动需要本线程初始化 STA COM。
             const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
             Launch(target, args);
             if (SUCCEEDED(hr)) CoUninitialize();

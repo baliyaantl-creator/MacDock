@@ -35,6 +35,13 @@ std::vector<BackgroundTrayApp> EnumerateBackgroundApps(size_t maxCount = 64);
 // 点击后台应用图标：优先唤起/切换到其主窗口，或重新拉起单实例托盘主界面（如 WorkBuddy / KeyBuddy）。
 bool ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app);
 
+// 点击 Dock 固定图标且当前无可见窗口时调用：
+// 若目标程序已在后台运行并拥有系统托盘图标，直接走原生托盘左键唤醒原已登录实例（绝不重复拉起 exe）；
+// 否则通过 Launcher（explorer.exe 委托）正常启动 fallbackTarget。
+void ActivateRunningTrayOrLaunchAsync(const std::wstring& resolvedExePath, const std::wstring& displayName,
+                                      const std::wstring& fallbackTarget,
+                                      const std::wstring& fallbackArgs = L"");
+
 // 触发指定托盘项（优先调用 UIA InvokePattern，失败则安全跳过）。
 bool InvokeTrayIcon(const std::wstring& name);
 

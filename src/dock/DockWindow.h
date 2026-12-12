@@ -159,12 +159,17 @@ private:
     // 开启 pinnedAppsMoveToRight 时，运行中的固定应用在左侧隐藏（改由右侧展示）。
     bool IsHiddenForRunning(const ItemEntry& item) const;
 
-    // 外部 OLE 拖放（拖入固定 / 拖入回收站）
+    // 外部 OLE 拖放（左侧固定区拖入固定 / 回收站拖入删除 / 右侧运行中应用悬停自动切窗）
     void RegisterExternalDropTarget();
     void RevokeExternalDropTarget();
     DWORD HandleExternalDragOver(POINT screenPt, const std::vector<std::wstring>& paths);
     void HandleExternalDragLeave();
     void HandleExternalDrop(POINT screenPt, const std::vector<std::wstring>& paths);
+    bool CanExternalDragSwitchItem(size_t index, bool hasFilePaths) const;
+    bool IsPointerInPinnedDropZone(float dipX, float dipY) const;
+    std::wstring DragSwitchKeyForItem(size_t index) const;
+    void StepExternalDragHoverSwitch();
+    void ActivateDockItemForDrag(size_t index);
 
     // 右键毛玻璃菜单、添加项目、音乐软件关联、启动台固定切换与自定义图标
     void ShowItemContextMenu(size_t index, int anchorScreenX, int anchorScreenY);
@@ -313,6 +318,11 @@ private:
     // 外部 OLE 拖放状态
     bool m_extDropActive = false;
     bool m_extDropOverTrash = false;
+    bool m_extDropOverSwitchTarget = false;
+    bool m_extDropHasFilePaths = false;
+    int m_extDragSwitchIdx = -1;
+    float m_extDragSwitchProgress = 0.0f;
+    StageDragHoverLogic m_extDragHover;
 
     // 智能隐藏 / 全屏避让状态
     bool m_occludedHide = false;

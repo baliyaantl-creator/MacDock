@@ -54,7 +54,7 @@ std::vector<std::wstring> DockDropTarget::ExtractFilePaths(IDataObject* pDataObj
 HRESULT STDMETHODCALLTYPE DockDropTarget::DragEnter(IDataObject* pDataObj, DWORD, POINTL pt,
                                                     DWORD* pdwEffect) {
     m_cachedPaths = ExtractFilePaths(pDataObj);
-    if (m_cachedPaths.empty() || !m_callbacks.onDragOver) {
+    if (!m_callbacks.onDragOver) {
         if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
         return S_OK;
     }
@@ -64,7 +64,7 @@ HRESULT STDMETHODCALLTYPE DockDropTarget::DragEnter(IDataObject* pDataObj, DWORD
 }
 
 HRESULT STDMETHODCALLTYPE DockDropTarget::DragOver(DWORD, POINTL pt, DWORD* pdwEffect) {
-    if (m_cachedPaths.empty() || !m_callbacks.onDragOver) {
+    if (!m_callbacks.onDragOver) {
         if (pdwEffect) *pdwEffect = DROPEFFECT_NONE;
         return S_OK;
     }

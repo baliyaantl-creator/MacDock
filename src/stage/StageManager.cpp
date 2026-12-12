@@ -1154,7 +1154,7 @@ void StageManager::StepDragHoverAt(int hit, POINT screenPt) {
         EnsureDragHoverTimer(false);
         m_dragHoverProgress = 0.0f;
         const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-        ActivateAppGroupForDrag(switchKey, shiftHeld, screenPt);
+        ActivateAppGroupForDragInternal(switchKey, shiftHeld, screenPt, true);
         return;
     }
 
@@ -1169,7 +1169,12 @@ void StageManager::StepDragHoverAt(int hit, POINT screenPt) {
     }
 }
 
-void StageManager::ActivateAppGroupForDrag(const std::wstring& appKey, bool addToStage, POINT screenPt) {
+void StageManager::ActivateAppGroupForDrag(const std::wstring& appKey, bool addToStage) {
+    ActivateAppGroupForDragInternal(appKey, addToStage, POINT{0, 0}, false);
+}
+
+void StageManager::ActivateAppGroupForDragInternal(const std::wstring& appKey, bool addToStage,
+                                                   POINT screenPt, bool fromStrip) {
     if (appKey.empty() || !m_enabled) return;
     auto it = std::find_if(m_apps.begin(), m_apps.end(),
                            [&](const TrackedApp& a) { return a.key == appKey; });
@@ -1182,7 +1187,8 @@ void StageManager::ActivateAppGroupForDrag(const std::wstring& appKey, bool addT
     m_dragReleaseTimeMs = 0;
     m_logic.ActivateGroup(appKey, addToStage);
 
-    LOG(L"StageManager: drag-hover switch -> %s (merge=%d)", appKey.c_str(), addToStage ? 1 : 0);
+    LOG(L"StageManager: drag-hover switch -> %s (merge=%d fromStrip=%d)", appKey.c_str(),
+        addToStage ? 1 : 0, fromStrip ? 1 : 0);
 
     for (const auto& w : it->windows) {
         if (w.hwnd && IsWindow(w.hwnd)) {
@@ -1198,22 +1204,24 @@ void StageManager::ActivateAppGroupForDrag(const std::wstring& appKey, bool addT
     ApplyStageVisibility();
     RebuildCards();
 
-    // 记录切换后当前光标下方新冒出的卡片 key，防乒乓误切回原窗口
-    std::wstring replacementKey;
-    if (m_stripHwnd && !m_cards.empty()) {
-        POINT cl = screenPt;
-        if (ScreenToClient(m_stripHwnd, &cl)) {
-            const int newHit = HitTestCard(static_cast<float>(cl.x) / m_dpiScale,
-                                           static_cast<float>(cl.y) / m_dpiScale);
-            if (newHit >= 0 && static_cast<size_t>(newHit) < m_cards.size()) {
-                replacementKey = m_cards[newHit].appKey;
-                m_hoverIndex = newHit;
+    if (fromStrip) {
+        // 记录切换后当前光标下方新冒出的卡片 key，防乒乓误切回原窗口
+        std::wstring replacementKey;
+        if (m_stripHwnd && !m_cards.empty()) {
+            POINT cl = screenPt;
+            if (ScreenToClient(m_stripHwnd, &cl)) {
+                const int newHit = HitTestCard(static_cast<float>(cl.x) / m_dpiScale,
+                                               static_cast<float>(cl.y) / m_dpiScale);
+                if (newHit >= 0 && static_cast<size_t>(newHit) < m_cards.size()) {
+                    replacementKey = m_cards[newHit].appKey;
+                    m_hoverIndex = newHit;
+                }
             }
         }
+        m_dragHover.MarkSwitched(replacementKey, now);
+        m_dragHoverProgress = 0.0f;
+        Redraw();
     }
-    m_dragHover.MarkSwitched(replacementKey, now);
-    m_dragHoverProgress = 0.0f;
-    Redraw();
 
     EnsureDragFinishTimer(true);
 }
