@@ -122,9 +122,9 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
 
     // 重新配置（主题/DPI/分辨率变化）时若仍处于全屏隐藏状态，保持移出屏幕，避免闪现
     if (m_fullscreenHidden) {
+        ShowWindow(m_hwnd, SW_HIDE);
         SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx - m_heightPx, m_widthPx, m_heightPx,
                      SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-        if (m_reserveTop) UnregisterTopAppBar();
     }
 
     m_bgRefreshCounter = 0;
@@ -134,17 +134,21 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
 
 void MenuBarWindow::SetFullscreenHidden(bool hidden) {
     if (!m_hwnd || !m_enabled || m_fullscreenHidden == hidden) return;
-    // 菜单/托盘抽屉正被使用时先不打断用户，下个 260ms 轮询周期会再次检测
+    // 菜单/托盘抽屉正被使用时先不打断用户，下个轮询周期会再次检测
     if (hidden && m_contextMenu && m_contextMenu->IsVisible()) return;
     m_fullscreenHidden = hidden;
     if (hidden) {
-        if (m_reserveTop) UnregisterTopAppBar();
+        // 仅隐藏并移出屏幕顶部，不再注销 TopAppBar：
+        // 真正的全屏应用覆盖整个物理显示器（不受 rcWork 影响）；若在全屏时注销 TopAppBar，
+        // 会把后台所有最大化窗口拉伸到 top=0，导致退出全屏后窗口依然占满整屏从而陷入全屏隐藏死锁。
+        ShowWindow(m_hwnd, SW_HIDE);
         SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx - m_heightPx, m_widthPx, m_heightPx,
                      SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     } else {
         SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx, m_widthPx, m_heightPx,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
-        if (m_reserveTop) RegisterTopAppBar();
+        if (m_reserveTop && !m_appBarRegistered) RegisterTopAppBar();
+        Redraw();
     }
 }
 

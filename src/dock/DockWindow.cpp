@@ -1615,6 +1615,21 @@ void DockWindow::CheckOcclusion() {
     }
 
     const OcclusionState st = FullscreenDetector::Detect(m_monitor, dockRect);
+    const bool exitedFullscreen = m_fullscreenActive && !st.fullscreen;
+    if (exitedFullscreen) {
+        // 退出全屏后清除启动隐藏锁，并刷新 TOPMOST Z-order（防止独占全屏游戏退出后打乱窗口层级）
+        m_postLaunchHide = false;
+        if (m_renderHwnd) {
+            SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        if (m_inputHwnd) {
+            SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        m_lastInputRectPx = {};
+    }
+
     m_taskbar.SetFullscreenPaused(st.fullscreen);
     // 顶部毛玻璃菜单栏与 Dock 共享同一套全屏检测：全屏游戏/视频时自动移出屏幕
     m_menuBar.SetFullscreenHidden(m_config.hideOnFullscreen && st.fullscreen);
@@ -1623,7 +1638,12 @@ void DockWindow::CheckOcclusion() {
                           (m_config.hideOnFullscreen && st.fullscreen) ||
                           (m_config.smartHide && st.occluded);
 
-    if (wantHide != m_occludedHide || st.fullscreen != m_fullscreenActive) {
+    if (wantHide != m_occludedHide || st.fullscreen != m_fullscreenActive || exitedFullscreen) {
+        if (st.fullscreen != m_fullscreenActive) {
+            LOG(L"Dock: fullscreen state %d -> %d (occluded=%d wantHide=%d)",
+                m_fullscreenActive ? 1 : 0, st.fullscreen ? 1 : 0, st.occluded ? 1 : 0,
+                wantHide ? 1 : 0);
+        }
         m_occludedHide = wantHide;
         m_fullscreenActive = st.fullscreen;
         if (!wantHide) {
@@ -3755,7 +3775,7 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         Wake();
                     }
                 }
-                if ((m_bgPollTick % 2) == 0) {
+                if (m_fullscreenActive || (m_bgPollTick % 2) == 0) {
                     CheckOcclusion();
                 }
                 m_taskbar.EnforceHidden();

@@ -19,6 +19,49 @@ bool GetVisualWindowRect(HWND hwnd, RECT& outRc) {
     return GetWindowRect(hwnd, &outRc) != FALSE;
 }
 
+bool IsTrueFullscreenWindow(HWND fg, HMONITOR monitor, const RECT& monRect) {
+    if (!fg || !IsWindowVisible(fg) || IsIconic(fg) || IsDesktopOrShellClass(fg)) return false;
+    if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != monitor) return false;
+
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
+        return false;
+    }
+
+    RECT visRc{};
+    if (!GetVisualWindowRect(fg, visRc) || visRc.right <= visRc.left || visRc.bottom <= visRc.top) {
+        return false;
+    }
+    const bool coversMonitor =
+        visRc.left <= monRect.left && visRc.top <= monRect.top &&
+        visRc.right >= monRect.right && visRc.bottom >= monRect.bottom;
+    if (!coversMonitor) return false;
+
+    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+    const bool hasWindowChrome =
+        ((style & WS_CAPTION) == WS_CAPTION) || ((style & WS_THICKFRAME) != 0);
+
+    // 关键修复：隐藏任务栏且无顶部预留区时，普通最大化窗口（WS_MAXIMIZE + 标准边框/标题栏）
+    // 也会贴满整个显示器，绝不能误判为全屏游戏/视频，否则退出全屏回到最大化窗口后会导致
+    // 顶部菜单栏与 Dock 永久卡死隐藏（直到按 Win 键切走焦点才恢复）。
+    if (IsZoomed(fg) && hasWindowChrome) {
+        return false;
+    }
+
+    // 若窗口仍带标准框架样式但未最大化，仅当其客户区本身真正铺满整个显示器时才视作全屏。
+    if (hasWindowChrome) {
+        RECT clientRc{};
+        if (!GetClientRect(fg, &clientRc)) return false;
+        POINT tl{clientRc.left, clientRc.top};
+        POINT br{clientRc.right, clientRc.bottom};
+        if (!ClientToScreen(fg, &tl) || !ClientToScreen(fg, &br)) return false;
+        if (tl.x > monRect.left || tl.y > monRect.top || br.x < monRect.right || br.y < monRect.bottom) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct OcclusionQuery {
     DWORD selfPid = 0;
     HMONITOR monitor = nullptr;
@@ -79,23 +122,21 @@ OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScre
     const DWORD selfPid = GetCurrentProcessId();
     bool fgOccluded = false;
 
-    // 1. 优先用纯 user32 检查前台窗口：覆盖整个显示器直接判定全屏，与 Dock 相交可提前跳过 EnumWindows
+    // 1. 优先检查前台窗口：精准区分真正全屏（无边框/F11/游戏）与普通最大化窗口，
+    //    若已与 Dock 相交还可提前跳过全桌面 EnumWindows。
     if (HWND fg = GetForegroundWindow()) {
         DWORD fgPid = 0;
         GetWindowThreadProcessId(fg, &fgPid);
         if (fgPid != 0 && fgPid != selfPid && IsWindowVisible(fg) && !IsIconic(fg) &&
             !IsDesktopOrShellClass(fg)) {
+            if (IsTrueFullscreenWindow(fg, monitor, mi.rcMonitor)) {
+                res.fullscreen = true;
+                res.occluded = true;
+                return res;
+            }
+
             RECT fgRect{};
             if (GetWindowRect(fg, &fgRect) && fgRect.right > fgRect.left && fgRect.bottom > fgRect.top) {
-                const bool coversMonitor =
-                    fgRect.left <= mi.rcMonitor.left && fgRect.top <= mi.rcMonitor.top &&
-                    fgRect.right >= mi.rcMonitor.right && fgRect.bottom >= mi.rcMonitor.bottom;
-                if (coversMonitor && MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) == monitor) {
-                    res.fullscreen = true;
-                    res.occluded = true;
-                    return res;
-                }
-
                 const LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
                 RECT coarseInter{};
                 if (((ex & WS_EX_TOOLWINDOW) == 0 || (ex & WS_EX_APPWINDOW) != 0) &&
@@ -115,11 +156,12 @@ OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScre
         }
     }
 
-    // 2. 系统通知状态检测（捕获独占 Direct3D 全屏游戏 / 演示模式），1 秒节流避免高频 Shell IPC
+    // 2. 系统通知状态检测（捕获独占 Direct3D 全屏游戏 / 演示模式），常规 1 秒节流避免高频 Shell IPC；
+    //    若上一轮正处于全屏状态则立即刷新，确保退出独占全屏时第一时间恢复 Dock 与菜单栏。
     static ULONGLONG s_lastQunsTick = 0;
     static bool s_lastQunsFullscreen = false;
     const ULONGLONG now = GetTickCount64();
-    if (s_lastQunsTick == 0 || now - s_lastQunsTick >= 1000) {
+    if (s_lastQunsTick == 0 || s_lastQunsFullscreen || now - s_lastQunsTick >= 1000) {
         s_lastQunsTick = now;
         QUERY_USER_NOTIFICATION_STATE quns{};
         s_lastQunsFullscreen =
