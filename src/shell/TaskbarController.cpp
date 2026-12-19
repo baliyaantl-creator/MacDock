@@ -280,7 +280,19 @@ void TaskbarController::UpdateEdgeGuard() {
 
     if (m_guardVisible && IsWindowVisible(m_guardHwnd) && EqualRect(&m_guardRect, &desired) &&
         m_guardInsertAfter == insertAfter) {
-        return;
+        // 校验防唤起护盾是否意外浮到 Dock 输入热区窗口上方（否则会吞掉触底唤出事件）
+        bool guardAboveInput = false;
+        if (m_dockInputHwnd && IsWindow(m_dockInputHwnd) &&
+            (GetWindowLongPtrW(m_dockInputHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+            HWND walk = GetWindow(m_guardHwnd, GW_HWNDNEXT);
+            for (int step = 0; walk && step < 24; ++step, walk = GetWindow(walk, GW_HWNDNEXT)) {
+                if (walk == m_dockInputHwnd) {
+                    guardAboveInput = true;
+                    break;
+                }
+            }
+        }
+        if (!guardAboveInput) return;
     }
 
     m_guardVisible = true;

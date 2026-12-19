@@ -19,9 +19,29 @@ bool GetVisualWindowRect(HWND hwnd, RECT& outRc) {
     return GetWindowRect(hwnd, &outRc) != FALSE;
 }
 
+bool IsIgnoredFullscreenOverlay(HWND fg) {
+    const LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+    if ((ex & WS_EX_TOOLWINDOW) != 0 && (ex & WS_EX_APPWINDOW) == 0) return true;
+    if ((ex & WS_EX_NOACTIVATE) != 0 && (ex & WS_EX_APPWINDOW) == 0) return true;
+    if ((ex & WS_EX_TRANSPARENT) != 0) return true;
+
+    wchar_t cls[96]{};
+    GetClassNameW(fg, cls, ARRAYSIZE(cls));
+    return wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+           wcscmp(cls, L"CEF-OSC-WIDGET") == 0 ||
+           wcscmp(cls, L"ApplicationManager_DesktopShellWindow") == 0 ||
+           wcscmp(cls, L"MultitaskingViewFrame") == 0 ||
+           wcscmp(cls, L"ForegroundStaging") == 0;
+}
+
 bool IsTrueFullscreenWindow(HWND fg, HMONITOR monitor, const RECT& monRect) {
     if (!fg || !IsWindowVisible(fg) || IsIconic(fg) || IsDesktopOrShellClass(fg)) return false;
+    if (IsIgnoredFullscreenOverlay(fg)) return false;
     if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != monitor) return false;
+
+    // 关键修复：普通最大化窗口（含无边框/自绘标题栏的 Electron/Qt/WPF 应用）同样带有 WS_MAXIMIZE，
+    // 而真正的无边框全屏游戏与 F11 浏览器全屏会去掉最大化状态直接覆盖显示器。
+    if (IsZoomed(fg)) return false;
 
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
@@ -40,13 +60,6 @@ bool IsTrueFullscreenWindow(HWND fg, HMONITOR monitor, const RECT& monRect) {
     const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
     const bool hasWindowChrome =
         ((style & WS_CAPTION) == WS_CAPTION) || ((style & WS_THICKFRAME) != 0);
-
-    // 关键修复：隐藏任务栏且无顶部预留区时，普通最大化窗口（WS_MAXIMIZE + 标准边框/标题栏）
-    // 也会贴满整个显示器，绝不能误判为全屏游戏/视频，否则退出全屏回到最大化窗口后会导致
-    // 顶部菜单栏与 Dock 永久卡死隐藏（直到按 Win 键切走焦点才恢复）。
-    if (IsZoomed(fg) && hasWindowChrome) {
-        return false;
-    }
 
     // 若窗口仍带标准框架样式但未最大化，仅当其客户区本身真正铺满整个显示器时才视作全屏。
     if (hasWindowChrome) {

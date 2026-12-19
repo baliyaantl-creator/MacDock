@@ -492,10 +492,26 @@ void DockWindow::HandleDeviceLost() {
 
 void DockWindow::UpdateMonitorMetrics(HMONITOR preferredMonitor) {
     POINT anchor{0, 0};
-    m_monitor = preferredMonitor ? preferredMonitor : MonitorFromPoint(anchor, MONITOR_DEFAULTTOPRIMARY);
+    HMONITOR nextMon = preferredMonitor ? preferredMonitor : MonitorFromPoint(anchor, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(m_monitor, &mi);
+    if (!GetMonitorInfoW(nextMon, &mi)) {
+        // 显示器切换/分辨率变更时旧 HMONITOR 可能失效，先按旧左上角再按主显示器回退
+        POINT fallbackPt{m_monitorLeftPx + 1, m_monitorTopPx + 1};
+        nextMon = MonitorFromPoint(fallbackPt, MONITOR_DEFAULTTOPRIMARY);
+        mi = {};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(nextMon, &mi)) {
+            nextMon = MonitorFromPoint(anchor, MONITOR_DEFAULTTOPRIMARY);
+            mi = {};
+            mi.cbSize = sizeof(mi);
+            if (!GetMonitorInfoW(nextMon, &mi)) {
+                LOG(L"Dock: GetMonitorInfoW failed, keeping previous monitor metrics");
+                return;
+            }
+        }
+    }
+    m_monitor = nextMon;
 
     UINT dpiX = 96;
     UINT dpiY = 96;
@@ -3294,8 +3310,16 @@ bool DockWindow::Step(float dt) {
             m_revealActive = true;
             m_revealPending = false;
             m_revealHoldSec = 0.0f;
-            // 用户已主动触边唤出 Dock，恢复常规智能隐藏行为。
+            // 用户已主动触边唤出 Dock，恢复常规智能隐藏行为，并确保窗口回到 TOPMOST 最顶层。
             m_postLaunchHide = false;
+            if (m_renderHwnd) {
+                SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+            if (m_inputHwnd) {
+                SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
         } else {
             animating = true;
         }
@@ -3700,9 +3724,20 @@ LRESULT CALLBACK DockWindow::InputWndProc(HWND hwnd, UINT msg, WPARAM wParam, LP
 LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == m_taskbar.TaskbarCreatedMessage() && msg != 0) {
         m_taskbar.HandleTaskbarCreated();
+        m_menuBar.HandleTaskbarCreated();
         // Explorer 重启后重建 SMTC 与系统通知 WinRT 订阅代理，避免缓存句柄失效导致不识别音乐/通知
         m_mediaSession.ResetConnection();
         m_notificationFeed.ResetConnection();
+        if (m_renderHwnd) {
+            SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        if (m_inputHwnd) {
+            SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+        m_lastInputRectPx = {};
+        m_desktopWidgets.EnsureAboveDesktop();
         RemoveTrayIcon();
         CreateTrayIcon();
         return 0;
@@ -3725,6 +3760,7 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             ApplyTaskbarMode();
             ApplySuiteModules();
             SyncRunningApps();
+            CheckOcclusion();
             Wake();
             return 0;
         case WM_SETTINGCHANGE:
@@ -3750,6 +3786,9 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 m_windowTracker.Refresh();
                 SyncRunningApps();
                 CheckOcclusion();
+                if (m_config.desktopWidgetsEnabled && !m_fullscreenActive) {
+                    m_desktopWidgets.EnsureAboveDesktop();
+                }
             } else if (wParam == kTimerToastFetch) {
                 KillTimer(hwnd, kTimerToastFetch);
                 m_notificationFeed.RequestRefresh(true);
@@ -3784,10 +3823,33 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         m_revealPending = false;
                         m_revealHoldSec = 0.0f;
                         Wake();
+                    } else if (insideInput && !m_pointerInside && m_occludedHide && !m_revealActive &&
+                               !m_fullscreenActive) {
+                        // 兜底：若边缘 WM_MOUSEMOVE 被防唤起护盾或其它置顶窗吞掉，仍按真实光标位置唤出 Dock
+                        m_pointerDipX = static_cast<float>(cursor.x - m_windowLeftPx) / m_dpiScale;
+                        m_pointerDipY = static_cast<float>(cursor.y - m_windowTopPx) / m_dpiScale;
+                        m_pointerInside = true;
+                        m_revealPending = true;
+                        Wake();
+                    }
+                }
+                if (m_hideProgress.value > 0.80f && !m_revealActive && !m_fullscreenActive) {
+                    if (m_inputHwnd && IsWindow(m_inputHwnd) &&
+                        (GetWindowLongPtrW(m_inputHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                        SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                    }
+                    if (m_renderHwnd && IsWindow(m_renderHwnd) &&
+                        (GetWindowLongPtrW(m_renderHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+                        SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
                     }
                 }
                 if (m_fullscreenActive || (m_bgPollTick % 2) == 0) {
                     CheckOcclusion();
+                    if (m_config.desktopWidgetsEnabled && !m_fullscreenActive) {
+                        m_desktopWidgets.EnsureAboveDesktop();
+                    }
                 }
                 m_taskbar.EnforceHidden();
                 PollBackgroundFeeds();

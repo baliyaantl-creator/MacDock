@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include "core/Log.h"
 #include "core/MathUtil.h"
 #include "core/StringUtil.h"
 #include "render/CompositionHost.h"
@@ -94,12 +95,28 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
 
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    GetMonitorInfoW(m_monitor, &mi);
+    if (!GetMonitorInfoW(m_monitor, &mi)) {
+        // 显示器切换/分辨率变更时旧 HMONITOR 可能已失效，回退主显示器并避免把菜单栏宽度压扁成 320px
+        m_monitor = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        mi = {};
+        mi.cbSize = sizeof(mi);
+        if (!GetMonitorInfoW(m_monitor, &mi)) {
+            LOG(L"MenuBar: GetMonitorInfoW failed, keeping previous geometry %dx%d", m_widthPx, m_heightPx);
+            return;
+        }
+    }
+    const int prevWidthPx = m_widthPx;
+    const int prevHeightPx = m_heightPx;
     m_monLeftPx = mi.rcMonitor.left;
     m_monTopPx = mi.rcMonitor.top;
     m_widthPx = std::max(320, static_cast<int>(mi.rcMonitor.right - mi.rcMonitor.left));
     m_heightPx = std::max(24, static_cast<int>(std::lround(kBarHeightDip * m_dpiScale)));
     m_widthDip = static_cast<float>(m_widthPx) / m_dpiScale;
+    if (prevWidthPx != m_widthPx || prevHeightPx != m_heightPx) {
+        LOG(L"MenuBar: geometry %dx%d -> %dx%d mon=(%d,%d) dpi=%.2f fs=%d",
+            prevWidthPx, prevHeightPx, m_widthPx, m_heightPx, m_monLeftPx, m_monTopPx, m_dpiScale,
+            m_fullscreenHidden ? 1 : 0);
+    }
 
     // iOS 26 / macOS Tahoe 通透液态玻璃菜单栏
     m_glass.ConfigureFullWindow(m_widthPx, m_heightPx, m_dpiScale, m_theme, 28.0f,
@@ -111,8 +128,15 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
     m_smallBadgeFmt =
         m_glass.CreateTextFormat(9.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
 
-    SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx, m_widthPx, m_heightPx,
-                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if (m_fullscreenHidden) {
+        // 重新配置（主题/DPI/分辨率变化）时若仍处于全屏隐藏状态，直接保持隐藏移出屏幕，避免闪现
+        ShowWindow(m_hwnd, SW_HIDE);
+        SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx - m_heightPx, m_widthPx, m_heightPx,
+                     SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    } else {
+        SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx, m_widthPx, m_heightPx,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
 
     if (m_reserveTop) {
         RegisterTopAppBar();
@@ -120,16 +144,26 @@ void MenuBarWindow::Configure(bool enabled, bool reserveTop, HMONITOR monitor, f
         UnregisterTopAppBar();
     }
 
-    // 重新配置（主题/DPI/分辨率变化）时若仍处于全屏隐藏状态，保持移出屏幕，避免闪现
-    if (m_fullscreenHidden) {
-        ShowWindow(m_hwnd, SW_HIDE);
-        SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx - m_heightPx, m_widthPx, m_heightPx,
-                     SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-    }
-
     m_bgRefreshCounter = 0;
+    // 无论状态文字是否变化，配置/分辨率/DPI 变化后必须按新宽度重排并重绘，
+    // 避免 m_fgSurface 已拉伸而右侧图标仍停留在旧分辨率坐标（全部挤在左侧）。
+    RebuildLayout();
     RefreshStatus();
+    if (!m_fullscreenHidden) Redraw();
     SetTimer(m_hwnd, kTimerClock, 3000, nullptr);
+}
+
+void MenuBarWindow::HandleTaskbarCreated() {
+    if (!m_hwnd || !m_enabled) return;
+    // Explorer 重启后会丢失旧的 TopAppBar 注册，需重置标志并重新注册。
+    m_appBarRegistered = false;
+    if (m_reserveTop) RegisterTopAppBar();
+    if (!m_fullscreenHidden) {
+        SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx, m_widthPx, m_heightPx,
+                     SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+        RebuildLayout();
+        Redraw();
+    }
 }
 
 void MenuBarWindow::SetFullscreenHidden(bool hidden) {
@@ -148,6 +182,8 @@ void MenuBarWindow::SetFullscreenHidden(bool hidden) {
         SetWindowPos(m_hwnd, HWND_TOPMOST, m_monLeftPx, m_monTopPx, m_widthPx, m_heightPx,
                      SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
         if (m_reserveTop && !m_appBarRegistered) RegisterTopAppBar();
+        RebuildLayout();
+        RefreshStatus();
         Redraw();
     }
 }
@@ -842,9 +878,12 @@ void MenuBarWindow::HandleItemClick(const BarHitItem& item, bool rightClick) {
                 const auto bgCopy = m_bgApps[item.bgIndex];
                 if (rightClick) {
                     const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
-                    // 默认弹出托盘应用自己的原生右键菜单；Shift+右键保留 MacDock 管理菜单。
-                    if (!shiftHeld && TrayBridge::ShowNativeTrayMenu(bgCopy, anchorX, anchorY)) {
-                        break;
+                    if (!shiftHeld) {
+                        if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->Hide();
+                        // 默认弹出托盘应用自己的原生右键菜单；Shift+右键保留 MacDock 管理菜单。
+                        if (TrayBridge::ShowNativeTrayMenu(bgCopy, anchorX, anchorY)) {
+                            break;
+                        }
                     }
                     if (!m_contextMenu) break;
                     const bool pinned = IsTrayAppPinned(bgCopy.pinKey);

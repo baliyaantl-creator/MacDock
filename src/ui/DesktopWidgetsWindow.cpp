@@ -145,6 +145,67 @@ void DrawWeatherVectorIcon(ID2D1DeviceContext* ctx, int kind, float cx, float cy
     }
 }
 
+bool IsWidgetWindowClass(HWND hwnd) {
+    if (!hwnd) return false;
+    wchar_t cls[64]{};
+    return GetClassNameW(hwnd, cls, ARRAYSIZE(cls)) > 0 && wcscmp(cls, kWidgetsClass) == 0;
+}
+
+// 查找承载 SHELLDLL_DefView（桌面图标层）的顶层宿主窗口：
+// Win10/11 + Wallpaper Engine 下通常在某个 WorkerW 内，Win11 24H2 或默认桌面下在 Progman 内。
+HWND FindDesktopHostWindow() {
+    static HWND s_cachedHost = nullptr;
+    if (s_cachedHost && IsWindow(s_cachedHost) &&
+        FindWindowExW(s_cachedHost, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
+        return s_cachedHost;
+    }
+
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman && FindWindowExW(progman, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
+        s_cachedHost = progman;
+        return s_cachedHost;
+    }
+
+    HWND workerHost = nullptr;
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            if (FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr) {
+                *reinterpret_cast<HWND*>(lp) = hwnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&workerHost));
+
+    s_cachedHost = workerHost ? workerHost : progman;
+    return s_cachedHost;
+}
+
+// 返回能把小组件稳稳置于桌面图标/壁纸层正上方、同时严格低于所有普通应用窗口的 hwndInsertAfter。
+HWND ComputeInsertAfterAboveDesktop(HWND desktopHost, HWND selfHwnd) {
+    if (!desktopHost || !IsWindow(desktopHost)) return HWND_BOTTOM;
+    HWND above = GetWindow(desktopHost, GW_HWNDPREV);
+    for (int step = 0; above && step < 256; ++step) {
+        if (above != selfHwnd && above != desktopHost && !IsWidgetWindowClass(above)) {
+            if ((GetWindowLongPtrW(above, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                return HWND_TOP;
+            }
+            return above;
+        }
+        above = GetWindow(above, GW_HWNDPREV);
+    }
+    return HWND_TOP;
+}
+
+bool IsWindowBelowDesktopHost(HWND desktopHost, HWND hwnd) {
+    if (!desktopHost || !hwnd || !IsWindow(desktopHost) || !IsWindow(hwnd)) return false;
+    HWND cur = GetWindow(desktopHost, GW_HWNDNEXT);
+    for (int step = 0; cur && step < 256; ++step, cur = GetWindow(cur, GW_HWNDNEXT)) {
+        if (cur == hwnd) return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 DesktopWidgetsWindow::~DesktopWidgetsWindow() {
@@ -207,7 +268,8 @@ void DesktopWidgetsWindow::EndEditNote(WidgetInstance& w) {
     KillTimer(w.hwnd, kTimerNoteCaret);
     const LONG_PTR ex = GetWindowLongPtrW(w.hwnd, GWL_EXSTYLE);
     SetWindowLongPtrW(w.hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
-    SetWindowPos(w.hwnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    const HWND insertAfter = ComputeInsertAfterAboveDesktop(FindDesktopHostWindow(), w.hwnd);
+    SetWindowPos(w.hwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     RedrawWidget(w);
 }
 
@@ -262,7 +324,8 @@ void DesktopWidgetsWindow::CreateInstance(const WidgetConfig& cfg) {
     const int padPx = static_cast<int>(inst->glass.ShadowPadPx());
     const int x = m_monLeftPx + static_cast<int>(std::lround(cfg.x * m_dpiScale)) - padPx;
     const int y = m_monTopPx + static_cast<int>(std::lround(cfg.y * m_dpiScale)) - padPx;
-    SetWindowPos(inst->hwnd, HWND_BOTTOM, x, y, inst->glass.WindowWidthPx(), inst->glass.WindowHeightPx(),
+    const HWND insertAfter = ComputeInsertAfterAboveDesktop(FindDesktopHostWindow(), inst->hwnd);
+    SetWindowPos(inst->hwnd, insertAfter, x, y, inst->glass.WindowWidthPx(), inst->glass.WindowHeightPx(),
                  SWP_NOACTIVATE | SWP_SHOWWINDOW);
 
     UINT tickMs = 2400;
@@ -467,6 +530,20 @@ void DesktopWidgetsWindow::SyncQuickNote(const std::wstring& quickNote) {
     m_quickNote = quickNote;
     for (auto& inst : m_instances) {
         if (inst && inst->cfg.type == L"note") RedrawWidget(*inst);
+    }
+}
+
+void DesktopWidgetsWindow::EnsureAboveDesktop() {
+    if (!m_enabled || m_instances.empty()) return;
+    HWND desktopHost = FindDesktopHostWindow();
+    if (!desktopHost) return;
+    for (auto& inst : m_instances) {
+        if (!inst || !inst->hwnd || !IsWindow(inst->hwnd) || inst->editingNote || inst->dragging) continue;
+        // 仅在小组件确实落到桌面宿主窗口（WorkerW/Progman）下方时才抬升，正常情况零 SetWindowPos 零闪烁。
+        if (IsWindowBelowDesktopHost(desktopHost, inst->hwnd)) {
+            const HWND insertAfter = ComputeInsertAfterAboveDesktop(desktopHost, inst->hwnd);
+            SetWindowPos(inst->hwnd, insertAfter, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
 }
 
@@ -986,11 +1063,12 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
             return 0;
 
         case WM_WINDOWPOSCHANGING: {
-            // 仅在实际要求调整 Z 序时保持置底；拖动移动使用 SWP_NOZORDER，
-            // 避免每一帧都把窗口重新压到最底层触发 DWM 重合成导致背景闪烁。
+            // 仅在实际要求调整 Z 序时约束层级：始终保持在桌面宿主（WorkerW/Progman）正上方、
+            // 普通应用窗口下方；绝不使用 HWND_BOTTOM，避免点击桌面/Win+D 后被桌面层盖住消失。
+            // 拖动移动使用 SWP_NOZORDER，不会触发重排闪烁。
             auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
             if (wp && !w.editingNote && (wp->flags & SWP_NOZORDER) == 0) {
-                wp->hwndInsertAfter = HWND_BOTTOM;
+                wp->hwndInsertAfter = ComputeInsertAfterAboveDesktop(FindDesktopHostWindow(), hwnd);
             }
             return 0;
         }

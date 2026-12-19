@@ -58,6 +58,7 @@ public:
     void RefreshStatus();
     // 与 Dock 共享 FullscreenDetector：全屏游戏/视频时把菜单栏整体移出屏幕顶部，退出后滑回。
     void SetFullscreenHidden(bool hidden);
+    void HandleTaskbarCreated();
     void Shutdown();
 
     bool IsEnabled() const { return m_enabled; }

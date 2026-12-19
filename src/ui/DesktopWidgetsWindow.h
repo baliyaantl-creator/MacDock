@@ -50,6 +50,7 @@ public:
                    const std::wstring& quickNote, HMONITOR monitor, float dpiScale, const Theme& theme);
     void ApplyTheme(const Theme& theme);
     void SyncQuickNote(const std::wstring& quickNote);
+    void EnsureAboveDesktop();
     size_t ActiveWidgetCount() const;
 
     struct RectF {

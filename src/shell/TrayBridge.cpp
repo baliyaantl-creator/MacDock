@@ -422,19 +422,33 @@ bool TryInvokeInHwnd(IUIAutomation* uia, HWND rootHwnd, const std::wstring& targ
 
 // ---- 原生托盘右键菜单 ----
 
-// explorer 托盘 Toolbar 的按钮 dwData 指向的 TRAYDATA 头部（x64 偏移：hwnd/uID/callback）。
+// explorer 托盘 Toolbar 的按钮 dwData 指向的 TRAYDATA 头部（x64 偏移：hwnd/uID/callback/flags/uVersion）。
 #pragma pack(push, 1)
-struct TrayDataHead {
+struct TrayDataHeadMin {
     HWND hwnd;
     UINT uID;
     UINT uCallbackMessage;
 };
+
+struct TrayDataHead {
+    HWND hwnd;
+    UINT uID;
+    UINT uCallbackMessage;
+    DWORD reserved0;
+    UINT uVersion;
+};
 #pragma pack(pop)
+#ifdef _WIN64
+static_assert(sizeof(TrayDataHeadMin) == 16, "Unexpected TrayDataHeadMin x64 layout");
+static_assert(sizeof(TrayDataHead) == 24, "Unexpected TrayDataHead x64 layout");
+#endif
 
 struct NativeTrayButton {
     HWND ownerHwnd = nullptr;
     UINT uID = 0;
     UINT callbackMessage = 0;
+    UINT uVersion = 0;
+    bool hasVersion = false;
     DWORD ownerPid = 0;
     HWND toolbar = nullptr;
     int index = -1;
@@ -510,15 +524,27 @@ void CollectToolbarTrayButtons(HWND toolbar, std::vector<NativeTrayButton>& out)
         if (!tb.dwData) continue;
 
         TrayDataHead td{};
-        if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(tb.dwData), &td, sizeof(td), &read) ||
-            read != sizeof(td) || !td.hwnd) {
-            continue;
+        bool hasVersion = false;
+        if (ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(tb.dwData), &td, sizeof(td), &read) &&
+            read == sizeof(td) && td.hwnd) {
+            hasVersion = (td.uVersion == 0 || td.uVersion == 3 || td.uVersion == 4);
+        } else {
+            TrayDataHeadMin tdMin{};
+            if (!ReadProcessMemory(proc, reinterpret_cast<LPCVOID>(tb.dwData), &tdMin, sizeof(tdMin), &read) ||
+                read != sizeof(tdMin) || !tdMin.hwnd) {
+                continue;
+            }
+            td.hwnd = tdMin.hwnd;
+            td.uID = tdMin.uID;
+            td.uCallbackMessage = tdMin.uCallbackMessage;
         }
 
         NativeTrayButton button;
         button.ownerHwnd = td.hwnd;
         button.uID = td.uID;
         button.callbackMessage = td.uCallbackMessage;
+        button.uVersion = td.uVersion;
+        button.hasVersion = hasVersion;
         button.toolbar = toolbar;
         button.index = i;
         GetWindowThreadProcessId(td.hwnd, &button.ownerPid);
@@ -604,22 +630,87 @@ int NativeButtonMatchScore(const NativeTrayButton& button, const BackgroundTrayA
 }
 
 bool SelectBestMatchingButton(const std::vector<NativeTrayButton>& buttons, const BackgroundTrayApp& app,
-                              NativeTrayButton& outBest) {
+                              NativeTrayButton& outBest, bool requireNonEmptyRect = true) {
     std::unordered_map<DWORD, std::wstring> pidPathCache;
     int bestScore = 0;
     for (const auto& button : buttons) {
-        if (button.clientRect.right <= button.clientRect.left ||
-            button.clientRect.bottom <= button.clientRect.top) {
+        if (requireNonEmptyRect &&
+            (button.clientRect.right <= button.clientRect.left ||
+             button.clientRect.bottom <= button.clientRect.top)) {
             continue;
         }
-        const int score = NativeButtonMatchScore(button, app, pidPathCache);
+        int score = NativeButtonMatchScore(button, app, pidPathCache);
+        if (score <= 0) continue;
+        if (!requireNonEmptyRect) {
+            // 直发 owner 回调时优先选择句柄有效、回调消息与版本字段可用的按钮
+            if (!button.ownerHwnd || !IsWindow(button.ownerHwnd) || button.callbackMessage < WM_USER) {
+                continue;
+            }
+            if (button.hasVersion) score += 2;
+        }
         if (score > bestScore) {
             bestScore = score;
             outBest = button;
-            if (bestScore >= 100) break;
+            if (bestScore >= 102) break;
         }
     }
     return bestScore > 0;
+}
+
+bool SendOwnerTrayRightCallback(const NativeTrayButton& btn, int screenX, int screenY) {
+    if (!btn.ownerHwnd || !IsWindow(btn.ownerHwnd) || btn.callbackMessage < WM_USER || !btn.hasVersion) {
+        return false;
+    }
+    if (btn.uVersion != 0 && btn.uVersion != 3 && btn.uVersion != 4) return false;
+    if (btn.uVersion == 4 && btn.uID > 0xFFFFu) return false;
+
+    SetCursorPos(screenX, screenY);
+    if (btn.ownerPid != 0) AllowSetForegroundWindow(btn.ownerPid);
+
+    bool ok = false;
+    if (btn.uVersion == 4) {
+        const WPARAM wp = MAKEWPARAM(static_cast<WORD>(static_cast<SHORT>(screenX)),
+                                     static_cast<WORD>(static_cast<SHORT>(screenY)));
+        ok = PostMessageW(btn.ownerHwnd, btn.callbackMessage, wp,
+                          MAKELPARAM(WM_RBUTTONDOWN, btn.uID)) != FALSE;
+        ok = (PostMessageW(btn.ownerHwnd, btn.callbackMessage, wp,
+                           MAKELPARAM(WM_RBUTTONUP, btn.uID)) != FALSE) && ok;
+        ok = (PostMessageW(btn.ownerHwnd, btn.callbackMessage, wp,
+                           MAKELPARAM(WM_CONTEXTMENU, btn.uID)) != FALSE) && ok;
+    } else {
+        const WPARAM wp = static_cast<WPARAM>(btn.uID);
+        ok = PostMessageW(btn.ownerHwnd, btn.callbackMessage, wp, WM_RBUTTONDOWN) != FALSE;
+        ok = (PostMessageW(btn.ownerHwnd, btn.callbackMessage, wp, WM_RBUTTONUP) != FALSE) && ok;
+        if (btn.uVersion == 3) {
+            ok = (PostMessageW(btn.ownerHwnd, btn.callbackMessage, wp, WM_CONTEXTMENU) != FALSE) && ok;
+        }
+    }
+    return ok;
+}
+
+bool TryAcquireNativeTrayOp() {
+    bool expected = false;
+    if (!g_nativeMenuInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return false;
+    }
+    g_nativeMenuInFlightSince.store(GetTickCount64(), std::memory_order_relaxed);
+    return true;
+}
+
+void WaitAfterNativeTrayRightClick() {
+    // 等待目标应用进入原生菜单追踪态（GUI_POPUPMENUMODE），避免过早关掉溢出面板打断慢启动菜单。
+    const ULONGLONG deadline = GetTickCount64() + 450;
+    bool menuObserved = false;
+    while (GetTickCount64() < deadline) {
+        GUITHREADINFO gti{};
+        gti.cbSize = sizeof(gti);
+        if (GetGUIThreadInfo(0, &gti) && (gti.flags & GUI_POPUPMENUMODE) != 0) {
+            menuObserved = true;
+            break;
+        }
+        Sleep(25);
+    }
+    Sleep(menuObserved ? 100 : 120);
 }
 
 void SendDirectToolbarRightClick(const NativeTrayButton& btn, int screenX, int screenY) {
@@ -1293,14 +1384,7 @@ bool TrayBridge::ActivateOrLaunchBackgroundApp(const BackgroundTrayApp& app) {
     //    彻底避免：
     //    (a) 强显隐藏窗口引发应用无响应
     //    (b) 盲目重新运行 exe 把已登录的微信等软件拉起一个新的未登录实例
-    const ULONGLONG nowMs = GetTickCount64();
-    bool expected = false;
-    if (!g_nativeMenuInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        if (nowMs - g_nativeMenuInFlightSince.load(std::memory_order_relaxed) < 1800) {
-            return true;
-        }
-    }
-    g_nativeMenuInFlightSince.store(nowMs, std::memory_order_relaxed);
+    if (!TryAcquireNativeTrayOp()) return true;
 
     BackgroundTrayApp appCopy;
     appCopy.name = app.name;
@@ -1357,14 +1441,7 @@ void TrayBridge::ActivateRunningTrayOrLaunchAsync(const std::wstring& resolvedEx
     }
 
     probe.pid = *pids.begin();
-    const ULONGLONG nowMs = GetTickCount64();
-    bool expected = false;
-    if (!g_nativeMenuInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        if (nowMs - g_nativeMenuInFlightSince.load(std::memory_order_relaxed) < 1800) {
-            return;
-        }
-    }
-    g_nativeMenuInFlightSince.store(nowMs, std::memory_order_relaxed);
+    if (!TryAcquireNativeTrayOp()) return;
 
     try {
         std::thread([probe = std::move(probe), fallbackTarget, fallbackArgs]() mutable {
@@ -1432,21 +1509,42 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
     HWND trayHost = FindWindowW(L"Shell_TrayWnd", nullptr);
     if (!overflowHost && !xamlHost && !trayHost) return false;
 
-    // 改用精确的 inFlight 锁（清理完立刻解锁，兜底超时 1800ms），彻底消除原先 2.5 秒硬冷却导致的右键无反应
-    const ULONGLONG nowMs = GetTickCount64();
-    bool expected = false;
-    if (!g_nativeMenuInFlight.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        if (nowMs - g_nativeMenuInFlightSince.load(std::memory_order_relaxed) < 1800) {
+    // 1. 优先直接向托盘图标 ownerHwnd 投递符合其 uVersion (0/3/4) 的原生右键回调：
+    //    - 零闪烁、不展开/翻转 Explorer 溢出面板 ^ 开关状态
+    //    - 不受隐藏/禁用的 Shell_TrayWnd（如 0x0 提升区工具栏）影响
+    //    - 不与后台托盘唤醒线程争夺溢出面板锁，消除连点或并发时的右键无反应
+    {
+        std::vector<HWND> allToolbars;
+        if (trayHost) {
+            if (HWND notify = FindWindowExW(trayHost, nullptr, L"TrayNotifyWnd", nullptr)) {
+                CollectToolbarsDeep(notify, allToolbars);
+            } else {
+                CollectToolbarsDeep(trayHost, allToolbars);
+            }
+        }
+        if (overflowHost) CollectToolbarsDeep(overflowHost, allToolbars);
+        if (xamlHost) CollectToolbarsDeep(xamlHost, allToolbars);
+
+        std::vector<NativeTrayButton> allButtons;
+        for (HWND tb : allToolbars) CollectToolbarTrayButtons(tb, allButtons);
+        NativeTrayButton directMatch;
+        if (SelectBestMatchingButton(allButtons, app, directMatch, false) &&
+            SendOwnerTrayRightCallback(directMatch, screenX, screenY)) {
+            LOG(L"TrayBridge: native menu owner callback app=%s owner=%p uID=0x%X ver=%u cb=0x%X tb=%p target=%d,%d",
+                app.name.c_str(), directMatch.ownerHwnd, directMatch.uID, directMatch.uVersion,
+                directMatch.callbackMessage, directMatch.toolbar, screenX, screenY);
             return true;
         }
     }
-    g_nativeMenuInFlightSince.store(nowMs, std::memory_order_relaxed);
+
+    // 2. 兜底路径（版本字段未知、UIPI 拦截 PostMessageW 或仅存在 XAML 溢出图标）：
+    //    严格互斥访问 NotifyIconOverflowWindow，绝不允许两个工作线程同时改写窗口样式/位置。
+    if (!TryAcquireNativeTrayOp()) return false;
     auto releaseInFlight = []() {
         g_nativeMenuInFlight.store(false, std::memory_order_release);
     };
 
-    // 1. 先零延迟检查主任务栏托盘（Shell_TrayWnd）：若目标图标就在主任务栏上，直接向其 ToolbarWindow32
-    //    投递右键消息即可弹出原生菜单（无需闪开溢出面板，耗时 <5ms）。
+    // 主任务栏图标仍可直发 ToolbarWindow32 右键消息（若 owner 回调未命中）。
     if (trayHost) {
         std::vector<HWND> trayToolbars;
         if (HWND notify = FindWindowExW(trayHost, nullptr, L"TrayNotifyWnd", nullptr)) {
@@ -1457,7 +1555,7 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
         std::vector<NativeTrayButton> trayButtons;
         for (HWND tb : trayToolbars) CollectToolbarTrayButtons(tb, trayButtons);
         NativeTrayButton trayMatch;
-        if (SelectBestMatchingButton(trayButtons, app, trayMatch)) {
+        if (SelectBestMatchingButton(trayButtons, app, trayMatch, true)) {
             LOG(L"TrayBridge: native menu direct taskbar app=%s toolbar=%p target=%d,%d",
                 app.name.c_str(), trayMatch.toolbar, screenX, screenY);
             SendDirectToolbarRightClick(trayMatch, screenX, screenY);
@@ -1535,15 +1633,19 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
     }
 
     if (!matchHost || !matchButton.toolbar) {
-        if (openedByUs && IsWindow(toggleButton)) {
+        if (openedByUs && IsWindow(host) && IsWindowVisible(host) && IsWindow(toggleButton)) {
             SendMessageW(toggleButton, BM_CLICK, 0, 0);
+            Sleep(10);
+            if (IsWindowVisible(host)) ShowWindow(host, SW_HIDE);
         }
-        SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
-        if (wasLayered) {
-            SetLayeredWindowAttributes(host, originalKey, originalAlpha, originalFlags);
+        if (IsWindow(host)) {
+            SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
+            if (wasLayered) {
+                SetLayeredWindowAttributes(host, originalKey, originalAlpha, originalFlags);
+            }
+            SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
+                         originalRect.left, originalRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         }
-        SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
-                     originalRect.left, originalRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         releaseInFlight();
         return false;
     }
@@ -1662,40 +1764,47 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
                 inputs[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
                 const UINT sent = SendInput(2, inputs, sizeof(INPUT));
                 LOG(L"TrayBridge: native menu SendInput=%u", sent);
-                Sleep(180);
+                WaitAfterNativeTrayRightClick();
             } else {
                 // 即使仍被提权叠加窗遮挡，也回退到向 ToolbarWindow32 直接投递右键消息，绝不直接放弃无反应！
                 LOG(L"TrayBridge: native menu occluded (hitClass=%s), fallback to direct toolbar right-click",
                     hitCls);
                 SendDirectToolbarRightClick(latestBtn, screenX, screenY);
-                Sleep(140);
+                WaitAfterNativeTrayRightClick();
             }
 
-            if (openedByUs) {
-                ShowWindow(host, SW_HIDE);
-                if (IsWindow(toggleButton)) {
-                    // 还原 Explorer 的溢出面板开关状态，避免任务栏 ^ 按钮停在“已打开”状态
-                    SendMessageW(toggleButton, BM_CLICK, 0, 0);
+            if (IsWindow(host)) {
+                if (openedByUs && IsWindowVisible(host)) {
+                    if (IsWindow(toggleButton)) {
+                        // 先在可见态点 ^ 按钮，让 Explorer 正常同步关闭状态，避免内部开关标志反转
+                        SendMessageW(toggleButton, BM_CLICK, 0, 0);
+                        Sleep(10);
+                    }
+                    if (IsWindowVisible(host)) ShowWindow(host, SW_HIDE);
                 }
+                SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
+                if (wasLayered) {
+                    SetLayeredWindowAttributes(host, originalKey, originalAlpha, originalFlags);
+                }
+                SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
+                             originalRect.left, originalRect.top, 0, 0,
+                             SWP_NOSIZE | SWP_NOACTIVATE | (wasVisible ? SWP_SHOWWINDOW : 0));
+            }
+        }).detach();
+    } catch (...) {
+        if (IsWindow(host)) {
+            if (openedByUs && IsWindowVisible(host) && IsWindow(toggleButton)) {
+                SendMessageW(toggleButton, BM_CLICK, 0, 0);
+                Sleep(10);
+                if (IsWindowVisible(host)) ShowWindow(host, SW_HIDE);
             }
             SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
             if (wasLayered) {
                 SetLayeredWindowAttributes(host, originalKey, originalAlpha, originalFlags);
             }
             SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
-                         originalRect.left, originalRect.top, 0, 0,
-                         SWP_NOSIZE | SWP_NOACTIVATE | (wasVisible ? SWP_SHOWWINDOW : 0));
-        }).detach();
-    } catch (...) {
-        if (openedByUs && IsWindow(toggleButton)) {
-            SendMessageW(toggleButton, BM_CLICK, 0, 0);
+                         originalRect.left, originalRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         }
-        SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
-        if (wasLayered) {
-            SetLayeredWindowAttributes(host, originalKey, originalAlpha, originalFlags);
-        }
-        SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
-                     originalRect.left, originalRect.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
         releaseInFlight();
         return false;
     }
