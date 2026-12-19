@@ -657,14 +657,19 @@ bool SelectBestMatchingButton(const std::vector<NativeTrayButton>& buttons, cons
     return bestScore > 0;
 }
 
-bool CanQueryTrayIconRect(const NativeTrayButton& btn) {
+bool QueryTrayIconRect(const NativeTrayButton& btn, RECT& outRect) {
+    outRect = {};
     if (!btn.ownerHwnd || !IsWindow(btn.ownerHwnd)) return false;
     NOTIFYICONIDENTIFIER nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = btn.ownerHwnd;
     nid.uID = btn.uID;
+    return SUCCEEDED(Shell_NotifyIconGetRect(&nid, &outRect));
+}
+
+bool CanQueryTrayIconRect(const NativeTrayButton& btn) {
     RECT rc{};
-    return SUCCEEDED(Shell_NotifyIconGetRect(&nid, &rc));
+    return QueryTrayIconRect(btn, rc);
 }
 
 void CollectVisibleTopLevelWindowsForPid(DWORD pid, std::unordered_set<HWND>& out) {
@@ -1680,10 +1685,48 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
                                 }
                             }
 
-                            bool rectNowReady = CanQueryTrayIconRect(directMatch);
+                            RECT iconRect{};
+                            bool rectNowReady = QueryTrayIconRect(directMatch, iconRect);
                             for (int i = 0; !rectNowReady && i < 6; ++i) {
                                 Sleep(10);
-                                rectNowReady = CanQueryTrayIconRect(directMatch);
+                                rectNowReady = QueryTrayIconRect(directMatch, iconRect);
+                            }
+
+                            bool movedOverflow = false;
+                            if (openedByUs && rectNowReady && IsWindow(host) &&
+                                iconRect.right > iconRect.left && iconRect.bottom > iconRect.top) {
+                                // Qt6 等应用会优先用 Shell_NotifyIconGetRect() 锚定菜单；
+                                // 隐身溢出面板默认位于 (0,28)，若不先平移到目标锚点会让菜单出现在屏幕左侧。
+                                RECT curOvfRect{};
+                                if (GetWindowRect(host, &curOvfRect)) {
+                                    const int iconCx = (iconRect.left + iconRect.right) / 2;
+                                    const int iconCy = (iconRect.top + iconRect.bottom) / 2;
+                                    if (std::abs(screenX - iconCx) > 2 || std::abs(screenY - iconCy) > 2) {
+                                        const int targetLeft = curOvfRect.left + (screenX - iconCx);
+                                        const int targetTop = curOvfRect.top + (screenY - iconCy);
+                                        if (SetWindowPos(host, nullptr, targetLeft, targetTop, 0, 0,
+                                                         SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)) {
+                                            movedOverflow = true;
+                                            int lastCx = iconCx;
+                                            int lastCy = iconCy;
+                                            for (int i = 0; i < 4; ++i) {
+                                                Sleep(10);
+                                                RECT movedRect{};
+                                                if (!QueryTrayIconRect(directMatch, movedRect)) break;
+                                                iconRect = movedRect;
+                                                const int newCx = (movedRect.left + movedRect.right) / 2;
+                                                const int newCy = (movedRect.top + movedRect.bottom) / 2;
+                                                if (std::abs(screenX - newCx) <= 2 &&
+                                                    std::abs(screenY - newCy) <= 2) {
+                                                    break;
+                                                }
+                                                if (i >= 1 && newCx == lastCx && newCy == lastCy) break;
+                                                lastCx = newCx;
+                                                lastCy = newCy;
+                                            }
+                                        }
+                                    }
+                                }
                             }
 
                             const bool posted = SendOwnerTrayRightCallback(directMatch, screenX, screenY);
@@ -1712,11 +1755,13 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
                             }
 
                             LOG(L"TrayBridge: native menu owner callback (ovf) app=%s owner=%p uID=0x%X "
-                                L"ver=%u cb=0x%X tb=%p rectReady=%d posted=%d menuObserved=%d opened=%d "
-                                L"target=%d,%d",
+                                L"ver=%u cb=0x%X tb=%p rectReady=%d moved=%d icon=%ld,%ld posted=%d "
+                                L"menuObserved=%d opened=%d target=%d,%d",
                                 appName.c_str(), directMatch.ownerHwnd, directMatch.uID, directMatch.uVersion,
                                 directMatch.callbackMessage, directMatch.toolbar, rectNowReady ? 1 : 0,
-                                posted ? 1 : 0, menuObserved ? 1 : 0, openedByUs ? 1 : 0, screenX, screenY);
+                                movedOverflow ? 1 : 0, (iconRect.left + iconRect.right) / 2,
+                                (iconRect.top + iconRect.bottom) / 2, posted ? 1 : 0,
+                                menuObserved ? 1 : 0, openedByUs ? 1 : 0, screenX, screenY);
                         }).detach();
                         return true;
                     } catch (...) {

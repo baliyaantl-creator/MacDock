@@ -880,12 +880,10 @@ void MenuBarWindow::HandleItemClick(const BarHitItem& item, bool rightClick) {
                     const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     if (!shiftHeld) {
                         if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->Hide();
-                        const DWORD msgPos = GetMessagePos();
-                        const int clickX = GET_X_LPARAM(msgPos);
-                        const int clickY = GET_Y_LPARAM(msgPos);
-                        // 默认弹出托盘应用自己的原生右键菜单（使用实际点击坐标，避免瞬移鼠标）；
+                        // 默认弹出托盘应用自己的原生右键菜单（锚定到图标正下方 work area 内，
+                        // 避免 Weixin 等 Qt5 应用因 y < rcWork.top 把菜单翻转到底部 Dock 下方）；
                         // Shift+右键保留 MacDock 管理菜单。
-                        if (TrayBridge::ShowNativeTrayMenu(bgCopy, clickX, clickY)) {
+                        if (TrayBridge::ShowNativeTrayMenu(bgCopy, anchorX, anchorY)) {
                             break;
                         }
                     }
