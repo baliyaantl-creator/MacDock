@@ -657,6 +657,78 @@ bool SelectBestMatchingButton(const std::vector<NativeTrayButton>& buttons, cons
     return bestScore > 0;
 }
 
+bool CanQueryTrayIconRect(const NativeTrayButton& btn) {
+    if (!btn.ownerHwnd || !IsWindow(btn.ownerHwnd)) return false;
+    NOTIFYICONIDENTIFIER nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = btn.ownerHwnd;
+    nid.uID = btn.uID;
+    RECT rc{};
+    return SUCCEEDED(Shell_NotifyIconGetRect(&nid, &rc));
+}
+
+void CollectVisibleTopLevelWindowsForPid(DWORD pid, std::unordered_set<HWND>& out) {
+    if (pid == 0) return;
+    struct Ctx {
+        DWORD pid;
+        std::unordered_set<HWND>* out;
+    } ctx{pid, &out};
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(lp);
+            DWORD wpid = 0;
+            GetWindowThreadProcessId(hwnd, &wpid);
+            if (wpid == c->pid && IsWindowVisible(hwnd)) {
+                c->out->insert(hwnd);
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+}
+
+bool HasOwnerMenuOrPopupAppeared(DWORD ownerPid, DWORD ownerTid, HWND origFg,
+                                 const std::unordered_set<HWND>& initialVisible) {
+    GUITHREADINFO gti{};
+    gti.cbSize = sizeof(gti);
+    if (ownerTid != 0 && GetGUIThreadInfo(ownerTid, &gti) &&
+        ((gti.flags & GUI_POPUPMENUMODE) != 0 || gti.hwndMenuOwner != nullptr)) {
+        return true;
+    }
+    gti = {};
+    gti.cbSize = sizeof(gti);
+    if (GetGUIThreadInfo(0, &gti) &&
+        ((gti.flags & GUI_POPUPMENUMODE) != 0 || gti.hwndMenuOwner != nullptr)) {
+        return true;
+    }
+    if (ownerPid != 0) {
+        HWND fg = GetForegroundWindow();
+        if (fg && fg != origFg) {
+            DWORD fgPid = 0;
+            GetWindowThreadProcessId(fg, &fgPid);
+            if (fgPid == ownerPid) return true;
+        }
+        std::unordered_set<HWND> current;
+        CollectVisibleTopLevelWindowsForPid(ownerPid, current);
+        for (HWND hwnd : current) {
+            if (initialVisible.find(hwnd) == initialVisible.end()) return true;
+        }
+    }
+    return false;
+}
+
+bool WaitForOwnerMenuObserved(DWORD ownerPid, DWORD ownerTid, HWND origFg,
+                              const std::unordered_set<HWND>& initialVisible, DWORD maxWaitMs) {
+    const ULONGLONG deadline = GetTickCount64() + maxWaitMs;
+    while (GetTickCount64() < deadline) {
+        if (HasOwnerMenuOrPopupAppeared(ownerPid, ownerTid, origFg, initialVisible)) {
+            Sleep(35);
+            return true;
+        }
+        Sleep(15);
+    }
+    return HasOwnerMenuOrPopupAppeared(ownerPid, ownerTid, origFg, initialVisible);
+}
+
 bool SendOwnerTrayRightCallback(const NativeTrayButton& btn, int screenX, int screenY) {
     if (!btn.ownerHwnd || !IsWindow(btn.ownerHwnd) || btn.callbackMessage < WM_USER || !btn.hasVersion) {
         return false;
@@ -664,7 +736,6 @@ bool SendOwnerTrayRightCallback(const NativeTrayButton& btn, int screenX, int sc
     if (btn.uVersion != 0 && btn.uVersion != 3 && btn.uVersion != 4) return false;
     if (btn.uVersion == 4 && btn.uID > 0xFFFFu) return false;
 
-    SetCursorPos(screenX, screenY);
     if (btn.ownerPid != 0) AllowSetForegroundWindow(btn.ownerPid);
 
     bool ok = false;
@@ -713,12 +784,11 @@ void WaitAfterNativeTrayRightClick() {
     Sleep(menuObserved ? 100 : 120);
 }
 
-void SendDirectToolbarRightClick(const NativeTrayButton& btn, int screenX, int screenY) {
+void SendDirectToolbarRightClick(const NativeTrayButton& btn) {
     if (!btn.toolbar || !IsWindow(btn.toolbar)) return;
     const int cx = (btn.clientRect.left + btn.clientRect.right) / 2;
     const int cy = (btn.clientRect.top + btn.clientRect.bottom) / 2;
     const LPARAM lp = MAKELPARAM(cx, cy);
-    SetCursorPos(screenX, screenY);
     if (btn.ownerPid != 0) AllowSetForegroundWindow(btn.ownerPid);
     PostMessageW(btn.toolbar, WM_MOUSEMOVE, 0, lp);
     PostMessageW(btn.toolbar, WM_RBUTTONDOWN, MK_RBUTTON, lp);
@@ -1528,12 +1598,132 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
         std::vector<NativeTrayButton> allButtons;
         for (HWND tb : allToolbars) CollectToolbarTrayButtons(tb, allButtons);
         NativeTrayButton directMatch;
-        if (SelectBestMatchingButton(allButtons, app, directMatch, false) &&
-            SendOwnerTrayRightCallback(directMatch, screenX, screenY)) {
-            LOG(L"TrayBridge: native menu owner callback app=%s owner=%p uID=0x%X ver=%u cb=0x%X tb=%p target=%d,%d",
-                app.name.c_str(), directMatch.ownerHwnd, directMatch.uID, directMatch.uVersion,
-                directMatch.callbackMessage, directMatch.toolbar, screenX, screenY);
-            return true;
+        if (SelectBestMatchingButton(allButtons, app, directMatch, false)) {
+            const bool canDirectCallback =
+                directMatch.ownerHwnd && IsWindow(directMatch.ownerHwnd) &&
+                directMatch.callbackMessage >= WM_USER && directMatch.hasVersion &&
+                (directMatch.uVersion == 0 || directMatch.uVersion == 3 || directMatch.uVersion == 4) &&
+                !(directMatch.uVersion == 4 && directMatch.uID > 0xFFFFu);
+            if (canDirectCallback) {
+                const bool inWin10Overflow =
+                    overflowHost &&
+                    FindAncestorByClass(directMatch.toolbar, L"NotifyIconOverflowWindow") == overflowHost;
+                const bool rectReady = CanQueryTrayIconRect(directMatch);
+                if (!inWin10Overflow || IsWindowVisible(overflowHost) || rectReady) {
+                    if (SendOwnerTrayRightCallback(directMatch, screenX, screenY)) {
+                        LOG(L"TrayBridge: native menu owner callback app=%s owner=%p uID=0x%X ver=%u cb=0x%X "
+                            L"tb=%p rectReady=%d target=%d,%d",
+                            app.name.c_str(), directMatch.ownerHwnd, directMatch.uID, directMatch.uVersion,
+                            directMatch.callbackMessage, directMatch.toolbar, rectReady ? 1 : 0, screenX,
+                            screenY);
+                        return true;
+                    }
+                } else {
+                    // Win10 溢出区关闭时 Shell_NotifyIconGetRect 会返回 E_FAIL；
+                    // Rust/Tauri tray-icon（如 Clash Verge）等库在回调入口若拿不到 rect 会直接 return 0。
+                    // 先在 alpha=1 + WS_EX_TRANSPARENT（零闪烁、穿透点击、不抢焦点）下短暂展开溢出区，
+                    // 再向 ownerHwnd 投递原生右键回调，等菜单出现后立刻收起溢出区。
+                    if (directMatch.ownerPid != 0) AllowSetForegroundWindow(directMatch.ownerPid);
+                    if (!TryAcquireNativeTrayOp()) return false;
+                    auto releaseInFlight = []() {
+                        g_nativeMenuInFlight.store(false, std::memory_order_release);
+                    };
+
+                    const HWND host = overflowHost;
+                    const bool wasVisible = IsWindowVisible(host) != FALSE;
+                    const LONG_PTR originalEx = GetWindowLongPtrW(host, GWL_EXSTYLE);
+                    const bool wasLayered = (originalEx & WS_EX_LAYERED) != 0;
+                    COLORREF originalKey = 0;
+                    BYTE originalAlpha = 255;
+                    DWORD originalFlags = 0;
+                    if (wasLayered) {
+                        GetLayeredWindowAttributes(host, &originalKey, &originalAlpha, &originalFlags);
+                    }
+                    RECT originalRect{};
+                    GetWindowRect(host, &originalRect);
+                    HWND toggleButton = wasVisible ? nullptr : FindOverflowToggleButton();
+                    const std::wstring appName = app.name;
+                    const DWORD ownerTid = GetWindowThreadProcessId(directMatch.ownerHwnd, nullptr);
+                    const HWND origFg = GetForegroundWindow();
+                    std::unordered_set<HWND> initialVisible;
+                    CollectVisibleTopLevelWindowsForPid(directMatch.ownerPid, initialVisible);
+
+                    try {
+                        std::thread([host, toggleButton, directMatch, appName, screenX, screenY, originalEx,
+                                     originalRect, wasVisible, wasLayered, originalKey, originalAlpha,
+                                     originalFlags, ownerTid, origFg,
+                                     initialVisible = std::move(initialVisible)]() mutable {
+                            struct Guard {
+                                ~Guard() { g_nativeMenuInFlight.store(false, std::memory_order_release); }
+                            } guard;
+
+                            bool openedByUs = false;
+                            if (!wasVisible && toggleButton && IsWindow(toggleButton) && IsWindow(host)) {
+                                SetWindowLongPtrW(host, GWL_EXSTYLE,
+                                                  originalEx | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+                                SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
+                                SendMessageW(toggleButton, BM_CLICK, 0, 0);
+                                openedByUs = true;
+
+                                for (int i = 0; i < 32; ++i) {
+                                    if (IsWindowVisible(host)) {
+                                        std::vector<HWND> tbs;
+                                        CollectToolbarsDeep(host, tbs);
+                                        if (!tbs.empty()) break;
+                                    }
+                                    Sleep(5);
+                                }
+                                if (IsWindow(host)) {
+                                    SetWindowLongPtrW(host, GWL_EXSTYLE,
+                                                      originalEx | WS_EX_LAYERED | WS_EX_TRANSPARENT);
+                                    SetLayeredWindowAttributes(host, 0, 1, LWA_ALPHA);
+                                }
+                            }
+
+                            bool rectNowReady = CanQueryTrayIconRect(directMatch);
+                            for (int i = 0; !rectNowReady && i < 6; ++i) {
+                                Sleep(10);
+                                rectNowReady = CanQueryTrayIconRect(directMatch);
+                            }
+
+                            const bool posted = SendOwnerTrayRightCallback(directMatch, screenX, screenY);
+                            bool menuObserved = false;
+                            if (posted) {
+                                menuObserved = WaitForOwnerMenuObserved(directMatch.ownerPid, ownerTid,
+                                                                        origFg, initialVisible, 320);
+                            }
+
+                            if (IsWindow(host)) {
+                                if (openedByUs && IsWindowVisible(host)) {
+                                    if (IsWindow(toggleButton)) {
+                                        SendMessageW(toggleButton, BM_CLICK, 0, 0);
+                                        Sleep(10);
+                                    }
+                                    if (IsWindowVisible(host)) ShowWindow(host, SW_HIDE);
+                                }
+                                SetWindowLongPtrW(host, GWL_EXSTYLE, originalEx);
+                                if (wasLayered) {
+                                    SetLayeredWindowAttributes(host, originalKey, originalAlpha,
+                                                               originalFlags);
+                                }
+                                SetWindowPos(host, (originalEx & WS_EX_TOPMOST) ? HWND_TOPMOST : HWND_NOTOPMOST,
+                                             originalRect.left, originalRect.top, 0, 0,
+                                             SWP_NOSIZE | SWP_NOACTIVATE | (wasVisible ? SWP_SHOWWINDOW : 0));
+                            }
+
+                            LOG(L"TrayBridge: native menu owner callback (ovf) app=%s owner=%p uID=0x%X "
+                                L"ver=%u cb=0x%X tb=%p rectReady=%d posted=%d menuObserved=%d opened=%d "
+                                L"target=%d,%d",
+                                appName.c_str(), directMatch.ownerHwnd, directMatch.uID, directMatch.uVersion,
+                                directMatch.callbackMessage, directMatch.toolbar, rectNowReady ? 1 : 0,
+                                posted ? 1 : 0, menuObserved ? 1 : 0, openedByUs ? 1 : 0, screenX, screenY);
+                        }).detach();
+                        return true;
+                    } catch (...) {
+                        releaseInFlight();
+                    }
+                }
+            }
         }
     }
 
@@ -1558,7 +1748,7 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
         if (SelectBestMatchingButton(trayButtons, app, trayMatch, true)) {
             LOG(L"TrayBridge: native menu direct taskbar app=%s toolbar=%p target=%d,%d",
                 app.name.c_str(), trayMatch.toolbar, screenX, screenY);
-            SendDirectToolbarRightClick(trayMatch, screenX, screenY);
+            SendDirectToolbarRightClick(trayMatch);
             releaseInFlight();
             return true;
         }
@@ -1769,7 +1959,7 @@ bool TrayBridge::ShowNativeTrayMenu(const BackgroundTrayApp& app, int screenX, i
                 // 即使仍被提权叠加窗遮挡，也回退到向 ToolbarWindow32 直接投递右键消息，绝不直接放弃无反应！
                 LOG(L"TrayBridge: native menu occluded (hitClass=%s), fallback to direct toolbar right-click",
                     hitCls);
-                SendDirectToolbarRightClick(latestBtn, screenX, screenY);
+                SendDirectToolbarRightClick(latestBtn);
                 WaitAfterNativeTrayRightClick();
             }
 

@@ -880,8 +880,12 @@ void MenuBarWindow::HandleItemClick(const BarHitItem& item, bool rightClick) {
                     const bool shiftHeld = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
                     if (!shiftHeld) {
                         if (m_contextMenu && m_contextMenu->IsVisible()) m_contextMenu->Hide();
-                        // 默认弹出托盘应用自己的原生右键菜单；Shift+右键保留 MacDock 管理菜单。
-                        if (TrayBridge::ShowNativeTrayMenu(bgCopy, anchorX, anchorY)) {
+                        const DWORD msgPos = GetMessagePos();
+                        const int clickX = GET_X_LPARAM(msgPos);
+                        const int clickY = GET_Y_LPARAM(msgPos);
+                        // 默认弹出托盘应用自己的原生右键菜单（使用实际点击坐标，避免瞬移鼠标）；
+                        // Shift+右键保留 MacDock 管理菜单。
+                        if (TrayBridge::ShowNativeTrayMenu(bgCopy, clickX, clickY)) {
                             break;
                         }
                     }
