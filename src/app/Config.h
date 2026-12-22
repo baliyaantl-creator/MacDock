@@ -13,10 +13,11 @@ struct DockItemConfig {
 
 struct WidgetConfig {
     std::wstring id;          // 唯一标识（如 "clock_1", "weather_1", "calendar_1", "sysmon_1", "note_1", "battery_1", "music_1", "pomodoro_1"）
-    std::wstring type;        // "clock" | "weather" | "calendar" | "sysmon" | "note" | "battery" | "music" | "pomodoro"
+    std::wstring type;        // "clock" | "weather" | "calendar" | "sysmon" | "note" | "battery" | "music" | "pomodoro" | "launchpad"
     float x = 40.0f;          // 桌面坐标 X（DIP）
     float y = 56.0f;          // 桌面坐标 Y（DIP）
     bool enabled = true;
+    bool collapsed = false;   // 抽屉折叠状态（当前用于桌面启动台）
 };
 
 struct DockConfig {
@@ -96,6 +97,7 @@ struct DockConfig {
     // ---- 多桌面小组件系统（9 款 macOS 桌面组件）----
     bool desktopWidgetsEnabled = false;     // 桌面小组件总开关
     std::wstring weatherCity;               // 天气小组件城市（空为自动定位）
+    float launchpadOpacity = 1.0f;          // 桌面启动台背景玻璃不透明度（0.0 ~ 1.0）
     std::vector<WidgetConfig> widgets;      // 可自由添加/移除/拖拽的桌面小组件列表
     std::wstring quickNote;                 // 快捷便签内容（桌面便签小组件直接点击编辑，与通知中心实时同步）
 

@@ -23,6 +23,10 @@ public:
     // 窗口拖动期间临时关闭实时背景采样，避免 HostBackdrop 跟随移动重采样造成背景闪烁；
     // 拖动结束后恢复毛玻璃。拖动态使用高不透明度底色，视觉上更稳定。
     void SuspendBackdrop(bool suspend);
+    // 调节玻璃底板（模糊背景 + 着色 + 外投影）的不透明度，保持前景图标与文字清晰可读。
+    void SetPlateOpacity(float opacity);
+    // 抽屉折叠/展开动画期间零重分配 GPU 裁剪高度与圆角，不触发表面 Resize 或阴影重算。
+    void SetVisualClipHeight(float cardHeightDip, float cornerRadiusDip);
     // 窗口隐藏时释放离屏 GPU/D2D 表面与模糊效果，保持长驻零额外显存与极低内存。
     void ReleaseSurfaces();
 
@@ -48,6 +52,7 @@ public:
 
 private:
     void RebuildBackdropBrush();
+    void ApplyPlateOpacity();
     void RedrawShadow();
 
     CompositionHost* m_host = nullptr;
@@ -57,6 +62,7 @@ private:
     wuc::Desktop::DesktopWindowTarget m_target{nullptr};
     wuc::ContainerVisual m_root{nullptr};
     wuc::SpriteVisual m_shadow{nullptr};
+    wuc::InsetClip m_shadowClip{nullptr};
     wuc::ContainerVisual m_plate{nullptr};
     wuc::CompositionRoundedRectangleGeometry m_clipGeometry{nullptr};
     wuc::SpriteVisual m_backdrop{nullptr};
@@ -76,6 +82,7 @@ private:
     float m_blurSigmaDip = 22.0f;
     float m_cornerRadiusDip = 12.0f;
     float m_tintAlphaOverride = -1.0f;
+    float m_plateOpacity = 1.0f;
     float m_shadowPadPx = 0.0f;
     float m_cardWidthPx = 100.0f;
     float m_cardHeightPx = 100.0f;

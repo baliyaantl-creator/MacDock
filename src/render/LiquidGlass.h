@@ -12,8 +12,10 @@
 namespace LiquidGlass {
 
 inline void DrawGlassShell(ID2D1DeviceContext* ctx, const D2D1_RECT_F& rect, float radius, bool dark,
-                           float dpiScale, bool accentFocus = false) {
+                           float dpiScale, bool accentFocus = false, float opacityScale = 1.0f) {
     if (!ctx) return;
+    const float op = std::clamp(opacityScale, 0.0f, 1.0f);
+    if (op <= 0.005f) return;
     const float w = rect.right - rect.left;
     const float h = rect.bottom - rect.top;
     if (w <= 2.0f || h <= 2.0f) return;
@@ -24,8 +26,8 @@ inline void DrawGlassShell(ID2D1DeviceContext* ctx, const D2D1_RECT_F& rect, flo
     // 1. 顶部曲面光学折射高光（Liquid Glass 镜面光泽，模拟厚玻璃顶部聚光）
     {
         const D2D1_GRADIENT_STOP sheenStops[3] = {
-            {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, dark ? 0.16f : 0.42f)},
-            {0.34f, D2D1::ColorF(0.92f, 0.96f, 1.0f, dark ? 0.04f : 0.12f)},
+            {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, (dark ? 0.16f : 0.42f) * op)},
+            {0.34f, D2D1::ColorF(0.92f, 0.96f, 1.0f, (dark ? 0.04f : 0.12f) * op)},
             {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
         };
         winrt::com_ptr<ID2D1GradientStopCollection> col;
@@ -45,7 +47,7 @@ inline void DrawGlassShell(ID2D1DeviceContext* ctx, const D2D1_RECT_F& rect, flo
     {
         const D2D1_GRADIENT_STOP botStops[2] = {
             {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
-            {1.0f, D2D1::ColorF(0.84f, 0.92f, 1.0f, dark ? 0.055f : 0.16f)},
+            {1.0f, D2D1::ColorF(0.84f, 0.92f, 1.0f, (dark ? 0.055f : 0.16f) * op)},
         };
         winrt::com_ptr<ID2D1GradientStopCollection> col;
         if (SUCCEEDED(ctx->CreateGradientStopCollection(botStops, 2, col.put())) && col) {
@@ -88,10 +90,10 @@ inline void DrawGlassShell(ID2D1DeviceContext* ctx, const D2D1_RECT_F& rect, flo
     }
 
     const D2D1_GRADIENT_STOP rimStops[4] = {
-        {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, dark ? 0.58f : 0.90f)},
-        {0.34f, D2D1::ColorF(0.88f, 0.94f, 1.0f, dark ? 0.14f : 0.34f)},
-        {0.70f, D2D1::ColorF(0.86f, 0.92f, 1.0f, dark ? 0.10f : 0.28f)},
-        {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, dark ? 0.34f : 0.72f)},
+        {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, (dark ? 0.58f : 0.90f) * op)},
+        {0.34f, D2D1::ColorF(0.88f, 0.94f, 1.0f, (dark ? 0.14f : 0.34f) * op)},
+        {0.70f, D2D1::ColorF(0.86f, 0.92f, 1.0f, (dark ? 0.10f : 0.28f) * op)},
+        {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, (dark ? 0.34f : 0.72f) * op)},
     };
     winrt::com_ptr<ID2D1GradientStopCollection> col;
     if (SUCCEEDED(ctx->CreateGradientStopCollection(rimStops, 4, col.put())) && col) {

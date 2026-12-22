@@ -135,7 +135,8 @@ bool WidgetsChanged(const std::vector<WidgetConfig>& a, const std::vector<Widget
     if (a.size() != b.size()) return true;
     for (size_t i = 0; i < a.size(); ++i) {
         if (a[i].id != b[i].id || a[i].type != b[i].type || a[i].enabled != b[i].enabled ||
-            std::fabs(a[i].x - b[i].x) > 1.0f || std::fabs(a[i].y - b[i].y) > 1.0f) {
+            a[i].collapsed != b[i].collapsed || std::fabs(a[i].x - b[i].x) > 1.0f ||
+            std::fabs(a[i].y - b[i].y) > 1.0f) {
             return true;
         }
     }
@@ -398,6 +399,16 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
             }
             m_config.Save();
         },
+        [this](const std::wstring& id, bool collapsed) {
+            for (auto& w : m_config.widgets) {
+                if (w.id == id) {
+                    w.collapsed = collapsed;
+                    break;
+                }
+            }
+            m_config.Save();
+            m_settings.SyncConfig(m_config);
+        },
         [this](const std::wstring& id) {
             for (auto& w : m_config.widgets) {
                 if (w.id == id) {
@@ -577,7 +588,7 @@ void DockWindow::ApplySuiteModules() {
                              m_config.stageManagerMaxGroups, m_monitor, m_dpiScale, m_theme,
                              m_config.menuBarEnabled);
     m_desktopWidgets.Configure(m_config.desktopWidgetsEnabled, m_config.widgets, m_config.weatherCity,
-                               m_config.quickNote, m_monitor, m_dpiScale, m_theme);
+                               m_config.quickNote, m_config.launchpadOpacity, m_monitor, m_dpiScale, m_theme);
     m_trafficLights.SetEnabled(m_config.macWindowTrafficLights);
     m_notificationFeed.ConfigureNativeToastSuppression(m_config.suppressNativeToast, m_renderHwnd,
                                                        kToastInterceptedMessage);
@@ -662,8 +673,11 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
         if (musicIdx >= 0) RenderMusicSlotSurface(*m_items[musicIdx], m_mediaSession.Snapshot());
         if (m_config.taskbarMode == L"appbar") ApplyTaskbarMode();
     }
+    const bool launchpadOpacityChanged =
+        (std::fabs(updated.launchpadOpacity - m_config.launchpadOpacity) > 0.001f);
     if (taskbarChanged) ApplyTaskbarMode();
     if (suiteChanged) ApplySuiteModules();
+    else if (launchpadOpacityChanged) m_desktopWidgets.SetLaunchpadOpacity(m_config.launchpadOpacity);
     if (unpinnedChanged) SyncRunningApps();
     if (hideChanged) CheckOcclusion();
     if (persist) m_config.Save();

@@ -31,6 +31,8 @@ void GlassSurfaceWindow::Attach(HWND hwnd, CompositionHost& host, GraphicsDevice
     m_target.Root(m_root);
 
     m_shadow = c.CreateSpriteVisual();
+    m_shadowClip = c.CreateInsetClip();
+    m_shadow.Clip(m_shadowClip);
     m_plate = c.CreateContainerVisual();
     m_clipGeometry = c.CreateRoundedRectangleGeometry();
     m_plate.Clip(c.CreateGeometricClip(m_clipGeometry));
@@ -53,6 +55,7 @@ void GlassSurfaceWindow::Attach(HWND hwnd, CompositionHost& host, GraphicsDevice
     m_plate.Children().InsertAtTop(m_tint);
 
     m_foreground = c.CreateSpriteVisual();
+    m_foreground.Clip(c.CreateGeometricClip(m_clipGeometry));
 
     m_root.Children().InsertAtTop(m_shadow);
     m_root.Children().InsertAtTop(m_plate);
@@ -87,6 +90,7 @@ void GlassSurfaceWindow::ConfigureCard(float cardWidthDip, float cardHeightDip, 
     m_shadow.IsVisible(m_shadowPadPx > 0.5f);
     m_shadow.Offset({0.0f, 0.0f, 0.0f});
     m_shadow.Size({static_cast<float>(m_winWidthPx), static_cast<float>(m_winHeightPx)});
+    if (m_shadowClip) m_shadowClip.BottomInset(0.0f);
 
     m_foreground.Offset({m_shadowPadPx, m_shadowPadPx, 0.0f});
     m_foreground.Size({m_cardWidthPx, m_cardHeightPx});
@@ -126,6 +130,7 @@ void GlassSurfaceWindow::ConfigureFullWindow(int widthPx, int heightPx, float dp
     m_plate.Offset({0.0f, 0.0f, 0.0f});
     m_plate.Size({m_cardWidthPx, m_cardHeightPx});
     m_shadow.IsVisible(false);
+    if (m_shadowClip) m_shadowClip.BottomInset(0.0f);
     m_foreground.Offset({0.0f, 0.0f, 0.0f});
     m_foreground.Size({m_cardWidthPx, m_cardHeightPx});
 
@@ -152,6 +157,35 @@ void GlassSurfaceWindow::SuspendBackdrop(bool suspend) {
     if (m_backdropSuspended == suspend) return;
     m_backdropSuspended = suspend;
     RebuildBackdropBrush();
+}
+
+void GlassSurfaceWindow::SetPlateOpacity(float opacity) {
+    m_plateOpacity = mathx::Clamp(opacity, 0.0f, 1.0f);
+    ApplyPlateOpacity();
+}
+
+void GlassSurfaceWindow::SetVisualClipHeight(float cardHeightDip, float cornerRadiusDip) {
+    if (m_fullWindow) return;
+    const float clampedH = std::clamp(std::round(cardHeightDip * m_dpiScale), 1.0f, m_cardHeightPx);
+    const float rPx = std::min(std::round(cornerRadiusDip * m_dpiScale), clampedH * 0.49f);
+    if (m_clipGeometry) {
+        m_clipGeometry.CornerRadius({rPx, rPx});
+        m_clipGeometry.Size({m_cardWidthPx, clampedH});
+    }
+    if (m_shadowClip) {
+        m_shadowClip.BottomInset(std::max(0.0f, m_cardHeightPx - clampedH));
+    }
+}
+
+void GlassSurfaceWindow::ApplyPlateOpacity() {
+    if (m_backdrop) {
+        const bool glass =
+            m_backdropSupported && m_theme.transparency && m_hostBackdrop && !m_backdropSuspended;
+        m_backdrop.IsVisible(glass && m_plateOpacity > 0.01f);
+        m_backdrop.Opacity(m_plateOpacity);
+    }
+    if (m_tint) m_tint.Opacity(m_plateOpacity);
+    if (m_shadow) m_shadow.Opacity(m_plateOpacity);
 }
 
 void GlassSurfaceWindow::ReleaseSurfaces() {
@@ -188,6 +222,7 @@ void GlassSurfaceWindow::RebuildBackdropBrush() {
     }
     const RgbaColor tint = m_theme.dark ? RgbaColor{18, 22, 32, alpha} : RgbaColor{246, 250, 255, alpha};
     m_tintBrush.Color(tint.ToWinRT());
+    ApplyPlateOpacity();
 }
 
 void GlassSurfaceWindow::RedrawShadow() {

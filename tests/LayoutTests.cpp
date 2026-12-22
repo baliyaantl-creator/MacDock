@@ -14,6 +14,7 @@
 #include "shell/SystemAudio.h"
 #include "shell/TrayBridge.h"
 #include "stage/StageLogic.h"
+#include "ui/LaunchpadWidgetLogic.h"
 #include "ui/MacAppIcons.h"
 #include "ui/MissionControlLayout.h"
 
@@ -317,6 +318,38 @@ void TestMacAppIconsAndV31Features() {
     const auto defWidgets = DockConfig::DefaultWidgets();
     CHECK(defWidgets.size() == 9);
     CHECK(defWidgets.back().type == L"launchpad");
+    CHECK(!defWidgets.back().collapsed);
+
+    // 测试桌面启动台抽屉折叠几何、无重叠布局、动画插值与透明度保底
+    {
+        const auto expNoPage = LaunchpadWidgetLogic::ComputeHeaderLayout(false, false);
+        const auto expPaged = LaunchpadWidgetLogic::ComputeHeaderLayout(false, true);
+        const auto col = LaunchpadWidgetLogic::ComputeHeaderLayout(true, true);
+        CHECK(expNoPage.prevRect.Empty() && expNoPage.nextRect.Empty());
+        CHECK(!expPaged.prevRect.Empty() && !expPaged.nextRect.Empty());
+        CHECK(expPaged.titleRect.x + expPaged.titleRect.w < expPaged.countRect.x);
+        CHECK(expPaged.countRect.x + expPaged.countRect.w < expPaged.prevRect.x);
+        CHECK(expPaged.prevRect.x + expPaged.prevRect.w < expPaged.nextRect.x);
+        CHECK(expPaged.nextRect.x + expPaged.nextRect.w < expPaged.toggleRect.x);
+        CHECK(expPaged.toggleRect.x + expPaged.toggleRect.w <= LaunchpadWidgetLogic::kWidthDip);
+
+        CHECK(col.prevRect.Empty() && col.nextRect.Empty());
+        CHECK(col.countRect.x + col.countRect.w < col.expandHitMinX);
+        CHECK(col.expandHitMinX <= col.toggleRect.x);
+        CHECK(col.toggleRect.x + col.toggleRect.w <= LaunchpadWidgetLogic::kWidthDip);
+
+        CHECK(Near(LaunchpadWidgetLogic::LerpHeight(384.0f, 46.0f, 0.0f), 384.0f));
+        CHECK(Near(LaunchpadWidgetLogic::LerpHeight(384.0f, 46.0f, 1.0f), 46.0f));
+        CHECK(LaunchpadWidgetLogic::LerpHeight(384.0f, 46.0f, 0.5f) < 120.0f);
+        CHECK(Near(LaunchpadWidgetLogic::CornerRadiusForHeight(46.0f), 22.0f));
+        CHECK(Near(LaunchpadWidgetLogic::CornerRadiusForHeight(384.0f), 24.0f));
+
+        CHECK(Near(LaunchpadWidgetLogic::EffectivePlateOpacity(0.0f, false), 0.0f));
+        CHECK(LaunchpadWidgetLogic::EffectivePlateOpacity(0.0f, true) >= 0.14f);
+        CHECK(Near(LaunchpadWidgetLogic::EffectiveShellOpacity(0.0f, false), 0.0f));
+        CHECK(LaunchpadWidgetLogic::EffectiveShellOpacity(0.0f, true) >= 0.35f);
+        CHECK(Near(LaunchpadWidgetLogic::EffectivePlateOpacity(0.65f, true), 0.65f));
+    }
 }
 
 }  // namespace

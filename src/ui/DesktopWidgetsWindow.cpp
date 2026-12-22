@@ -9,6 +9,7 @@
 #include "shell/Launcher.h"
 #include "ui/ContextMenuWindow.h"
 #include "ui/DesktopWidgetsWindow.h"
+#include "ui/LaunchpadWidgetLogic.h"
 #include "ui/MacIcons.h"
 
 #ifndef DWMWA_USE_HOSTBACKDROPBRUSH
@@ -21,6 +22,7 @@ constexpr wchar_t kWidgetsClass[] = L"MacDockDesktopWidgetItem";
 constexpr float kShadowPad = 12.0f;
 constexpr UINT_PTR kTimerWidgetTick = 301;
 constexpr UINT_PTR kTimerNoteCaret = 302;
+constexpr UINT_PTR kTimerLaunchAnim = 303;
 constexpr UINT kLaunchpadIconsMsg = WM_APP + 40;
 
 struct LaunchpadIconResult {
@@ -60,8 +62,8 @@ void WidgetDimensions(const std::wstring& type, float& outW, float& outH) {
         outH = 142.0f;
     } else if (type == L"launchpad") {
         // 4×4 桌面快捷方式/文件夹网格
-        outW = 368.0f;
-        outH = 384.0f;
+        outW = LaunchpadWidgetLogic::kWidthDip;
+        outH = LaunchpadWidgetLogic::kExpandedHeightDip;
     } else {
         // note 快捷便签
         outW = 246.0f;
@@ -89,6 +91,23 @@ int FirstWeekdayOfMonth(int y, int m) {
     static const int t[] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
     if (m < 3) y -= 1;
     return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + 1) % 7;
+}
+
+void DrawChevron(ID2D1DeviceContext* ctx, float cx, float cy, float halfW, float halfH, bool up,
+                 float stroke, ID2D1Brush* brush) {
+    if (!ctx || !brush) return;
+    winrt::com_ptr<ID2D1Factory> factory;
+    ctx->GetFactory(factory.put());
+    winrt::com_ptr<ID2D1StrokeStyle> style;
+    if (factory) {
+        const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+        factory->CreateStrokeStyle(&props, nullptr, 0, style.put());
+    }
+    const float yTip = up ? (cy - halfH) : (cy + halfH);
+    const float yEdge = up ? (cy + halfH) : (cy - halfH);
+    ctx->DrawLine(D2D1::Point2F(cx - halfW, yEdge), D2D1::Point2F(cx, yTip), brush, stroke, style.get());
+    ctx->DrawLine(D2D1::Point2F(cx, yTip), D2D1::Point2F(cx + halfW, yEdge), brush, stroke, style.get());
 }
 
 void DrawProgressRing(ID2D1DeviceContext* ctx, float cx, float cy, float rad, float stroke, float ratio,
@@ -237,6 +256,7 @@ void DesktopWidgetsWindow::DestroyAllInstances() {
         if (inst && inst->hwnd) {
             KillTimer(inst->hwnd, kTimerWidgetTick);
             KillTimer(inst->hwnd, kTimerNoteCaret);
+            KillTimer(inst->hwnd, kTimerLaunchAnim);
             DestroyWindow(inst->hwnd);
             inst->hwnd = nullptr;
         }
@@ -279,6 +299,14 @@ void DesktopWidgetsWindow::CreateInstance(const WidgetConfig& cfg) {
     inst->owner = this;
     inst->cfg = cfg;
     WidgetDimensions(cfg.type, inst->widthDip, inst->heightDip);
+    float cornerRadiusDip = 24.0f;
+    if (cfg.type == L"launchpad") {
+        inst->launchCollapsed = cfg.collapsed;
+        inst->heightDip = inst->launchCollapsed ? LaunchpadWidgetLogic::kCollapsedHeightDip
+                                                : LaunchpadWidgetLogic::kExpandedHeightDip;
+        inst->launchCurrentH = inst->heightDip;
+        cornerRadiusDip = LaunchpadWidgetLogic::CornerRadiusForHeight(inst->heightDip);
+    }
 
     SYSTEMTIME now{};
     GetLocalTime(&now);
@@ -295,8 +323,11 @@ void DesktopWidgetsWindow::CreateInstance(const WidgetConfig& cfg) {
     const BOOL enableBackdrop = TRUE;
     DwmSetWindowAttribute(inst->hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, &enableBackdrop, sizeof(enableBackdrop));
     inst->glass.Attach(inst->hwnd, *m_host, *m_gfx, true);
-    inst->glass.ConfigureCard(inst->widthDip, inst->heightDip, kShadowPad, 24.0f, m_dpiScale, m_theme, 30.0f,
-                              m_theme.dark ? 0.28f : 0.40f);
+    inst->glass.ConfigureCard(inst->widthDip, inst->heightDip, kShadowPad, cornerRadiusDip, m_dpiScale,
+                              m_theme, 30.0f, m_theme.dark ? 0.28f : 0.40f);
+    if (cfg.type == L"launchpad") {
+        ApplyLaunchpadOpacity(*inst);
+    }
     inst->bigFmt =
         inst->glass.CreateTextFormat(32.0f, DWRITE_FONT_WEIGHT_LIGHT, DWRITE_TEXT_ALIGNMENT_LEADING, false);
     inst->titleFmt =
@@ -435,7 +466,7 @@ bool DesktopWidgetsWindow::RefreshLaunchpadItems(WidgetInstance& w, bool force) 
     const int totalRows = static_cast<int>((w.launchItems.size() + kLaunchCols - 1) / kLaunchCols);
     const int maxStart = std::max(0, totalRows - kLaunchRows);
     w.launchScrollRow = std::clamp(w.launchScrollRow, 0, maxStart);
-    RequestLaunchpadIcons(w);
+    if (!w.launchCollapsed) RequestLaunchpadIcons(w);
     return true;
 }
 
@@ -485,13 +516,15 @@ int DesktopWidgetsWindow::HitTestLaunchpadItem(const WidgetInstance& w, float lx
 
 void DesktopWidgetsWindow::Configure(bool enabled, const std::vector<WidgetConfig>& widgets,
                                      const std::wstring& weatherCity, const std::wstring& quickNote,
-                                     HMONITOR monitor, float dpiScale, const Theme& theme) {
+                                     float launchpadOpacity, HMONITOR monitor, float dpiScale,
+                                     const Theme& theme) {
     m_enabled = enabled;
     m_monitor = monitor ? monitor : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     m_dpiScale = std::max(1.0f, dpiScale);
     m_theme = theme;
     m_weatherCity = weatherCity;
     m_quickNote = quickNote;
+    m_launchpadOpacity = mathx::Clamp(launchpadOpacity, 0.0f, 1.0f);
 
     DestroyAllInstances();
     if (!m_enabled) return;
@@ -547,11 +580,102 @@ void DesktopWidgetsWindow::EnsureAboveDesktop() {
     }
 }
 
+void DesktopWidgetsWindow::ApplyLaunchpadOpacity(WidgetInstance& w) {
+    if (w.cfg.type != L"launchpad") return;
+    w.glass.SetPlateOpacity(LaunchpadWidgetLogic::EffectivePlateOpacity(m_launchpadOpacity, w.launchCollapsed));
+}
+
+void DesktopWidgetsWindow::SetLaunchpadOpacity(float opacity) {
+    m_launchpadOpacity = mathx::Clamp(opacity, 0.0f, 1.0f);
+    for (auto& inst : m_instances) {
+        if (!inst || !inst->hwnd || inst->cfg.type != L"launchpad") continue;
+        ApplyLaunchpadOpacity(*inst);
+        if (!inst->launchAnimActive) RedrawWidget(*inst);
+    }
+}
+
+void DesktopWidgetsWindow::ToggleLaunchpadCollapsed(WidgetInstance& w) {
+    if (w.cfg.type != L"launchpad" || !w.hwnd) return;
+    const bool nextCollapsed = !w.launchCollapsed;
+    w.launchCollapsed = nextCollapsed;
+    w.cfg.collapsed = nextCollapsed;
+    w.launchHover = -1;
+    w.launchPressed = -1;
+    w.launchToggleHover = false;
+    if (m_callbacks.onWidgetCollapsed) m_callbacks.onWidgetCollapsed(w.cfg.id, nextCollapsed);
+
+    const float currentH = w.launchAnimActive ? w.launchCurrentH : w.heightDip;
+    const float targetH = nextCollapsed ? LaunchpadWidgetLogic::kCollapsedHeightDip
+                                        : LaunchpadWidgetLogic::kExpandedHeightDip;
+
+    if (!nextCollapsed && !w.launchAnimActive) {
+        // 展开时先一次性分配完整窗口与表面，立刻裁剪到小条高度后再绘制，避免首帧闪全高。
+        w.heightDip = LaunchpadWidgetLogic::kExpandedHeightDip;
+        w.glass.ConfigureCard(w.widthDip, w.heightDip, kShadowPad,
+                              LaunchpadWidgetLogic::kExpandedRadiusDip, m_dpiScale, m_theme, 30.0f,
+                              m_theme.dark ? 0.28f : 0.40f);
+        ApplyLaunchpadOpacity(w);
+        w.glass.SetVisualClipHeight(LaunchpadWidgetLogic::kCollapsedHeightDip,
+                                    LaunchpadWidgetLogic::kCollapsedRadiusDip);
+        SetWindowPos(w.hwnd, nullptr, 0, 0, w.glass.WindowWidthPx(), w.glass.WindowHeightPx(),
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        w.launchAnimStartH = LaunchpadWidgetLogic::kCollapsedHeightDip;
+        w.launchCurrentH = LaunchpadWidgetLogic::kCollapsedHeightDip;
+        w.launchAnimTargetH = targetH;
+        w.launchAnimStartTick = GetTickCount64();
+        w.launchAnimActive = true;
+        RedrawWidget(w);
+        RequestLaunchpadIcons(w);
+    } else {
+        // 折叠或动画中途反向：复用现有满高表面做零分配 GPU 裁剪动画，收尾时再收缩 HWND。
+        w.launchAnimStartH = currentH;
+        w.launchCurrentH = currentH;
+        w.launchAnimTargetH = targetH;
+        w.launchAnimStartTick = GetTickCount64();
+        w.launchAnimActive = true;
+        ApplyLaunchpadOpacity(w);
+    }
+    SetTimer(w.hwnd, kTimerLaunchAnim, 16, nullptr);
+}
+
+void DesktopWidgetsWindow::StepLaunchpadAnimation(WidgetInstance& w) {
+    if (!w.launchAnimActive || !w.hwnd) return;
+    const ULONGLONG elapsed = GetTickCount64() - w.launchAnimStartTick;
+    const float t = std::clamp(
+        static_cast<float>(elapsed) / static_cast<float>(LaunchpadWidgetLogic::kAnimDurationMs), 0.0f, 1.0f);
+    const float curH = LaunchpadWidgetLogic::LerpHeight(w.launchAnimStartH, w.launchAnimTargetH, t);
+    w.launchCurrentH = curH;
+    w.glass.SetVisualClipHeight(curH, LaunchpadWidgetLogic::CornerRadiusForHeight(curH));
+
+    if (t >= 1.0f) {
+        KillTimer(w.hwnd, kTimerLaunchAnim);
+        w.launchAnimActive = false;
+        w.heightDip = w.launchCollapsed ? LaunchpadWidgetLogic::kCollapsedHeightDip
+                                        : LaunchpadWidgetLogic::kExpandedHeightDip;
+        w.launchCurrentH = w.heightDip;
+        w.glass.ConfigureCard(w.widthDip, w.heightDip, kShadowPad,
+                              LaunchpadWidgetLogic::CornerRadiusForHeight(w.heightDip), m_dpiScale, m_theme,
+                              30.0f, m_theme.dark ? 0.28f : 0.40f);
+        ApplyLaunchpadOpacity(w);
+        SetWindowPos(w.hwnd, nullptr, 0, 0, w.glass.WindowWidthPx(), w.glass.WindowHeightPx(),
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        RedrawWidget(w);
+        if (!w.launchCollapsed) RequestLaunchpadIcons(w);
+    }
+}
+
 void DesktopWidgetsWindow::RedrawWidget(WidgetInstance& w) {
     const float s = m_dpiScale;
     const float wPx = w.glass.CardWidthPx();
     const float hPx = w.glass.CardHeightPx();
-    const float rPx = std::round(24.0f * s);
+    const float cornerDip = (w.cfg.type == L"launchpad")
+                                ? LaunchpadWidgetLogic::CornerRadiusForHeight(w.heightDip)
+                                : 24.0f;
+    const float rPx = std::round(cornerDip * s);
+    const float shellOpacity = (w.cfg.type == L"launchpad")
+                                   ? LaunchpadWidgetLogic::EffectiveShellOpacity(m_launchpadOpacity,
+                                                                                 w.launchCollapsed)
+                                   : 1.0f;
 
     SYSTEMTIME now{};
     GetLocalTime(&now);
@@ -592,7 +716,7 @@ void DesktopWidgetsWindow::RedrawWidget(WidgetInstance& w) {
 
         // iOS 26 液态玻璃外壳（曲面高光 + 菲涅耳折射光边，无生硬黑线框！）
         LiquidGlass::DrawGlassShell(ctx, D2D1::RectF(0.0f, 0.0f, wPx, hPx), rPx, m_theme.dark, s,
-                                    w.editingNote);
+                                    w.editingNote, shellOpacity);
 
         if (w.cfg.type == L"clock") {
             const float cx = 58.0f * s;
@@ -838,136 +962,185 @@ void DesktopWidgetsWindow::RedrawWidget(WidgetInstance& w) {
                                subB.get());
             }
         } else if (w.cfg.type == L"launchpad") {
-            // 组件 9：桌面启动台（桌面快捷方式 + 桌面文件夹，4×4 网格）
+            // 组件 9：桌面启动台（支持顶部抽屉折叠为小条、点击右侧展开、以及偏好设置调节背景透明度）
+            const bool drawCollapsed = w.launchCollapsed && !w.launchAnimActive;
+            const int totalRows =
+                static_cast<int>((w.launchItems.size() + kLaunchCols - 1) / kLaunchCols);
+            const int maxStart = std::max(0, totalRows - kLaunchRows);
+            const bool hasPages = (!w.launchItems.empty() && maxStart > 0);
+            const auto hdr = LaunchpadWidgetLogic::ComputeHeaderLayout(drawCollapsed, hasPages, w.widthDip);
+
+            w.launchToggleRect = RectF{hdr.toggleRect.x, hdr.toggleRect.y, hdr.toggleRect.w, hdr.toggleRect.h};
+            w.launchExpandHitMinX = hdr.expandHitMinX;
+            w.launchPrevRect = RectF{};
+            w.launchNextRect = RectF{};
+
             if (w.titleFmt) {
                 ctx->DrawTextW(L"桌面启动台", 5, w.titleFmt.get(),
-                               D2D1::RectF(kLaunchPad * s, 12.0f * s, (w.widthDip - 210.0f) * s, 36.0f * s),
+                               D2D1::RectF(hdr.titleRect.x * s, hdr.titleRect.y * s,
+                                           (hdr.titleRect.x + hdr.titleRect.w) * s,
+                                           (hdr.titleRect.y + hdr.titleRect.h) * s),
                                textB.get());
             }
-            if (w.centerFmt) {
+            if (w.smallFmt) {
                 wchar_t countText[48]{};
                 swprintf_s(countText, L"%zu 项", w.launchItems.size());
-                ctx->DrawTextW(countText, static_cast<UINT32>(wcslen(countText)), w.centerFmt.get(),
-                               D2D1::RectF((w.widthDip - 196.0f) * s, 14.0f * s,
-                                           (w.widthDip - 96.0f) * s, 34.0f * s),
+                ctx->DrawTextW(countText, static_cast<UINT32>(wcslen(countText)), w.smallFmt.get(),
+                               D2D1::RectF(hdr.countRect.x * s, hdr.countRect.y * s,
+                                           (hdr.countRect.x + hdr.countRect.w) * s,
+                                           (hdr.countRect.y + hdr.countRect.h) * s),
                                subB.get());
             }
 
-            w.launchHitRects.clear();
-            if (w.launchItems.empty()) {
-                if (w.centerFmt) {
-                    ctx->DrawTextW(L"桌面暂无快捷方式或文件夹", 12, w.centerFmt.get(),
-                                   D2D1::RectF(kLaunchPad * s, (kLaunchHeaderH + 40.0f) * s,
-                                               (w.widthDip - kLaunchPad) * s, (w.heightDip - 20.0f) * s),
-                                   subB.get());
+            if (drawCollapsed) {
+                w.launchHitRects.clear();
+                const D2D1_RECT_F expPx =
+                    D2D1::RectF(hdr.toggleRect.x * s, hdr.toggleRect.y * s,
+                                (hdr.toggleRect.x + hdr.toggleRect.w) * s,
+                                (hdr.toggleRect.y + hdr.toggleRect.h) * s);
+                LiquidGlass::DrawGlassPill(ctx, expPx, 9.0f * s, w.launchToggleHover, false,
+                                           D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.92f),
+                                           m_theme.dark, s);
+                if (w.smallFmt) {
+                    ctx->DrawTextW(L"展开", 2, w.smallFmt.get(),
+                                   D2D1::RectF((hdr.toggleRect.x + 12.0f) * s, hdr.toggleRect.y * s,
+                                               (hdr.toggleRect.x + hdr.toggleRect.w - 20.0f) * s,
+                                               (hdr.toggleRect.y + hdr.toggleRect.h) * s),
+                                   w.launchToggleHover ? blueB.get() : textB.get());
                 }
+                DrawChevron(ctx, (hdr.toggleRect.x + hdr.toggleRect.w - 14.0f) * s,
+                            (hdr.toggleRect.y + hdr.toggleRect.h * 0.5f + 0.5f) * s, 4.2f * s, 2.5f * s,
+                            false, 1.7f * s, w.launchToggleHover ? blueB.get() : textB.get());
             } else {
-                const int totalRows = static_cast<int>((w.launchItems.size() + kLaunchCols - 1) / kLaunchCols);
-                const int maxStart = std::max(0, totalRows - kLaunchRows);
-                w.launchScrollRow = std::clamp(w.launchScrollRow, 0, maxStart);
+                const D2D1_RECT_F togPx =
+                    D2D1::RectF(hdr.toggleRect.x * s, hdr.toggleRect.y * s,
+                                (hdr.toggleRect.x + hdr.toggleRect.w) * s,
+                                (hdr.toggleRect.y + hdr.toggleRect.h) * s);
+                LiquidGlass::DrawGlassPill(ctx, togPx, 8.0f * s, w.launchToggleHover, false,
+                                           D2D1::ColorF(10 / 255.0f, 132 / 255.0f, 1.0f, 0.92f),
+                                           m_theme.dark, s);
+                DrawChevron(ctx, (hdr.toggleRect.x + hdr.toggleRect.w * 0.5f) * s,
+                            (hdr.toggleRect.y + hdr.toggleRect.h * 0.5f - 0.5f) * s, 4.5f * s, 2.6f * s,
+                            true, 1.7f * s, w.launchToggleHover ? blueB.get() : textB.get());
 
-                w.launchPrevRect = RectF{};
-                w.launchNextRect = RectF{};
-                if (maxStart > 0) {
-                    const float btn = 24.0f;
-                    const float by = 10.0f;
-                    const float nextX = w.widthDip - kLaunchPad - btn;
-                    const float prevX = nextX - btn - 6.0f;
-                    w.launchPrevRect = RectF{prevX, by, btn, btn};
-                    w.launchNextRect = RectF{nextX, by, btn, btn};
-                    const D2D1_RECT_F prevPx = D2D1::RectF(prevX * s, by * s, (prevX + btn) * s, (by + btn) * s);
-                    const D2D1_RECT_F nextPx = D2D1::RectF(nextX * s, by * s, (nextX + btn) * s, (by + btn) * s);
-                    ctx->FillRoundedRectangle(
-                        D2D1::RoundedRect(prevPx, 7.0f * s, 7.0f * s), pillBg.get());
-                    ctx->FillRoundedRectangle(
-                        D2D1::RoundedRect(nextPx, 7.0f * s, 7.0f * s), pillBg.get());
+                w.launchHitRects.clear();
+                if (w.launchItems.empty()) {
                     if (w.centerFmt) {
-                        ctx->DrawTextW(L"▲", 1, w.centerFmt.get(), prevPx,
-                                       w.launchScrollRow > 0 ? textB.get() : subB.get());
-                        ctx->DrawTextW(L"▼", 1, w.centerFmt.get(), nextPx,
-                                       w.launchScrollRow < maxStart ? textB.get() : subB.get());
+                        ctx->DrawTextW(L"桌面暂无快捷方式或文件夹", 12, w.centerFmt.get(),
+                                       D2D1::RectF(kLaunchPad * s, (kLaunchHeaderH + 40.0f) * s,
+                                                   (w.widthDip - kLaunchPad) * s, (w.heightDip - 20.0f) * s),
+                                       subB.get());
                     }
-                }
+                } else {
+                    w.launchScrollRow = std::clamp(w.launchScrollRow, 0, maxStart);
 
-                const float cellW =
-                    (w.widthDip - kLaunchPad * 2.0f - (kLaunchCols - 1) * kLaunchGap) / kLaunchCols;
-                const float cellH =
-                    (w.heightDip - kLaunchHeaderH - kLaunchPad - (kLaunchRows - 1) * kLaunchGap) / kLaunchRows;
-
-                const auto bmpProps = D2D1::BitmapProperties1(
-                    D2D1_BITMAP_OPTIONS_NONE,
-                    D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-
-                for (int r = 0; r < kLaunchRows; ++r) {
-                    for (int c = 0; c < kLaunchCols; ++c) {
-                        const size_t index =
-                            static_cast<size_t>((w.launchScrollRow + r) * kLaunchCols + c);
-                        if (index >= w.launchItems.size()) break;
-
-                        const float x = kLaunchPad + c * (cellW + kLaunchGap);
-                        const float y = kLaunchHeaderH + r * (cellH + kLaunchGap);
-                        const RectF cell{x, y, cellW, cellH};
-                        if (static_cast<int>(index) == w.launchHover) {
-                            ctx->FillRoundedRectangle(
-                                D2D1::RoundedRect(
-                                    D2D1::RectF(x * s, y * s, (x + cellW) * s, (y + cellH) * s),
-                                    12.0f * s, 12.0f * s),
-                                pillBg.get());
+                    if (hasPages) {
+                        w.launchPrevRect =
+                            RectF{hdr.prevRect.x, hdr.prevRect.y, hdr.prevRect.w, hdr.prevRect.h};
+                        w.launchNextRect =
+                            RectF{hdr.nextRect.x, hdr.nextRect.y, hdr.nextRect.w, hdr.nextRect.h};
+                        const D2D1_RECT_F prevPx =
+                            D2D1::RectF(hdr.prevRect.x * s, hdr.prevRect.y * s,
+                                        (hdr.prevRect.x + hdr.prevRect.w) * s,
+                                        (hdr.prevRect.y + hdr.prevRect.h) * s);
+                        const D2D1_RECT_F nextPx =
+                            D2D1::RectF(hdr.nextRect.x * s, hdr.nextRect.y * s,
+                                        (hdr.nextRect.x + hdr.nextRect.w) * s,
+                                        (hdr.nextRect.y + hdr.nextRect.h) * s);
+                        ctx->FillRoundedRectangle(
+                            D2D1::RoundedRect(prevPx, 7.0f * s, 7.0f * s), pillBg.get());
+                        ctx->FillRoundedRectangle(
+                            D2D1::RoundedRect(nextPx, 7.0f * s, 7.0f * s), pillBg.get());
+                        if (w.centerFmt) {
+                            ctx->DrawTextW(L"▲", 1, w.centerFmt.get(), prevPx,
+                                           w.launchScrollRow > 0 ? textB.get() : subB.get());
+                            ctx->DrawTextW(L"▼", 1, w.centerFmt.get(), nextPx,
+                                           w.launchScrollRow < maxStart ? textB.get() : subB.get());
                         }
+                    }
 
-                        const auto& item = w.launchItems[index];
-                        const float iconSize = std::min(46.0f, cellW - 16.0f);
-                        const float iconX = x + (cellW - iconSize) * 0.5f;
-                        const float iconY = y + 6.0f;
-                        if (!item.icon.Empty()) {
-                            winrt::com_ptr<ID2D1Bitmap1> bmp;
-                            if (SUCCEEDED(ctx->CreateBitmap(
-                                    D2D1::SizeU(static_cast<UINT32>(item.icon.width),
-                                                static_cast<UINT32>(item.icon.height)),
-                                    item.icon.bgra.data(), static_cast<UINT32>(item.icon.width) * 4, bmpProps,
-                                    bmp.put())) &&
-                                bmp) {
-                                const D2D1_RECT_F dst{iconX * s, iconY * s, (iconX + iconSize) * s,
-                                                      (iconY + iconSize) * s};
-                                ctx->DrawBitmap(bmp.get(), &dst, 1.0f,
-                                                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                    const float cellW =
+                        (w.widthDip - kLaunchPad * 2.0f - (kLaunchCols - 1) * kLaunchGap) / kLaunchCols;
+                    const float cellH =
+                        (w.heightDip - kLaunchHeaderH - kLaunchPad - (kLaunchRows - 1) * kLaunchGap) /
+                        kLaunchRows;
+
+                    const auto bmpProps = D2D1::BitmapProperties1(
+                        D2D1_BITMAP_OPTIONS_NONE,
+                        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+
+                    for (int r = 0; r < kLaunchRows; ++r) {
+                        for (int c = 0; c < kLaunchCols; ++c) {
+                            const size_t index =
+                                static_cast<size_t>((w.launchScrollRow + r) * kLaunchCols + c);
+                            if (index >= w.launchItems.size()) break;
+
+                            const float x = kLaunchPad + c * (cellW + kLaunchGap);
+                            const float y = kLaunchHeaderH + r * (cellH + kLaunchGap);
+                            const RectF cell{x, y, cellW, cellH};
+                            if (static_cast<int>(index) == w.launchHover) {
+                                ctx->FillRoundedRectangle(
+                                    D2D1::RoundedRect(
+                                        D2D1::RectF(x * s, y * s, (x + cellW) * s, (y + cellH) * s),
+                                        12.0f * s, 12.0f * s),
+                                    pillBg.get());
                             }
-                        } else {
-                            ctx->FillRoundedRectangle(
-                                D2D1::RoundedRect(
-                                    D2D1::RectF(iconX * s, iconY * s, (iconX + iconSize) * s,
-                                                (iconY + iconSize) * s),
-                                    10.0f * s, 10.0f * s),
-                                pillBg.get());
-                        }
 
-                        if (w.labelFmt && !item.name.empty()) {
-                            ctx->DrawTextW(item.name.c_str(), static_cast<UINT32>(item.name.size()),
-                                           w.labelFmt.get(),
-                                           D2D1::RectF((x + 2.0f) * s, (iconY + iconSize + 3.0f) * s,
-                                                       (x + cellW - 2.0f) * s, (y + cellH - 2.0f) * s),
-                                           textB.get());
+                            const auto& item = w.launchItems[index];
+                            const float iconSize = std::min(46.0f, cellW - 16.0f);
+                            const float iconX = x + (cellW - iconSize) * 0.5f;
+                            const float iconY = y + 6.0f;
+                            if (!item.icon.Empty()) {
+                                winrt::com_ptr<ID2D1Bitmap1> bmp;
+                                if (SUCCEEDED(ctx->CreateBitmap(
+                                        D2D1::SizeU(static_cast<UINT32>(item.icon.width),
+                                                    static_cast<UINT32>(item.icon.height)),
+                                        item.icon.bgra.data(), static_cast<UINT32>(item.icon.width) * 4,
+                                        bmpProps, bmp.put())) &&
+                                    bmp) {
+                                    const D2D1_RECT_F dst{iconX * s, iconY * s, (iconX + iconSize) * s,
+                                                          (iconY + iconSize) * s};
+                                    ctx->DrawBitmap(bmp.get(), &dst, 1.0f,
+                                                    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+                                }
+                            } else {
+                                ctx->FillRoundedRectangle(
+                                    D2D1::RoundedRect(
+                                        D2D1::RectF(iconX * s, iconY * s, (iconX + iconSize) * s,
+                                                    (iconY + iconSize) * s),
+                                        10.0f * s, 10.0f * s),
+                                    pillBg.get());
+                            }
+
+                            if (w.labelFmt && !item.name.empty()) {
+                                ctx->DrawTextW(item.name.c_str(), static_cast<UINT32>(item.name.size()),
+                                               w.labelFmt.get(),
+                                               D2D1::RectF((x + 2.0f) * s, (iconY + iconSize + 3.0f) * s,
+                                                           (x + cellW - 2.0f) * s, (y + cellH - 2.0f) * s),
+                                               textB.get());
+                            }
+                            w.launchHitRects.emplace_back(cell, index);
                         }
-                        w.launchHitRects.emplace_back(cell, index);
                     }
-                }
 
-                if (totalRows > kLaunchRows) {
-                    const float trackX = (w.widthDip - 6.0f) * s;
-                    const float trackY = kLaunchHeaderH * s;
-                    const float trackH = (w.heightDip - kLaunchHeaderH - kLaunchPad) * s;
-                    ctx->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(trackX, trackY, trackX + 3.0f * s, trackY + trackH),
-                                          1.5f * s, 1.5f * s),
-                        trackB.get());
-                    const float thumbH = trackH * static_cast<float>(kLaunchRows) / static_cast<float>(totalRows);
-                    const float thumbY =
-                        trackY + (trackH - thumbH) * static_cast<float>(w.launchScrollRow) /
-                                     static_cast<float>(std::max(1, totalRows - kLaunchRows));
-                    ctx->FillRoundedRectangle(
-                        D2D1::RoundedRect(D2D1::RectF(trackX, thumbY, trackX + 3.0f * s, thumbY + thumbH),
-                                          1.5f * s, 1.5f * s),
-                        blueB.get());
+                    if (totalRows > kLaunchRows) {
+                        const float trackX = (w.widthDip - 6.0f) * s;
+                        const float trackY = kLaunchHeaderH * s;
+                        const float trackH = (w.heightDip - kLaunchHeaderH - kLaunchPad) * s;
+                        ctx->FillRoundedRectangle(
+                            D2D1::RoundedRect(D2D1::RectF(trackX, trackY, trackX + 3.0f * s, trackY + trackH),
+                                              1.5f * s, 1.5f * s),
+                            trackB.get());
+                        const float thumbH =
+                            trackH * static_cast<float>(kLaunchRows) / static_cast<float>(totalRows);
+                        const float thumbY =
+                            trackY + (trackH - thumbH) * static_cast<float>(w.launchScrollRow) /
+                                         static_cast<float>(std::max(1, totalRows - kLaunchRows));
+                        ctx->FillRoundedRectangle(
+                            D2D1::RoundedRect(D2D1::RectF(trackX, thumbY, trackX + 3.0f * s, thumbY + thumbH),
+                                              1.5f * s, 1.5f * s),
+                            blueB.get());
+                    }
                 }
             }
         } else {
@@ -1088,6 +1261,10 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
         }
 
         case WM_TIMER:
+            if (wParam == kTimerLaunchAnim) {
+                StepLaunchpadAnimation(w);
+                return 0;
+            }
             if (wParam == kTimerNoteCaret && w.editingNote) {
                 w.caretVisible = !w.caretVisible;
                 RedrawWidget(w);
@@ -1124,7 +1301,7 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
                         needRedraw = true;
                     }
                 } else if (w.cfg.type == L"launchpad") {
-                    needRedraw = RefreshLaunchpadItems(w, false);
+                    needRedraw = RefreshLaunchpadItems(w, false) && !w.launchAnimActive;
                 }
                 if (needRedraw) RedrawWidget(w);
             }
@@ -1195,7 +1372,11 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
                 std::vector<ContextMenuItem> menu;
                 if (isNote) menu.push_back({4, L"编辑便签内容", true, false, false, false});
                 if (isWeather) menu.push_back({1, L"立即刷新实时天气", true, false, false, false});
-                if (isLaunchpad) menu.push_back({5, L"刷新桌面快捷方式与文件夹", true, false, false, false});
+                if (isLaunchpad) {
+                    menu.push_back(
+                        {6, w.launchCollapsed ? L"展开桌面启动台" : L"折叠桌面启动台", true, false, false, false});
+                    menu.push_back({5, L"刷新桌面快捷方式与文件夹", true, false, false, false});
+                }
                 menu.push_back({2, L"添加与管理桌面小组件…", true, false, false, false});
                 menu.push_back(ContextMenuItem::Separator());
                 menu.push_back({3, L"移除此小组件", true, false, true, false});
@@ -1203,11 +1384,13 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
                 m_contextMenu->Show(pt.x, pt.y, menu, m_theme, m_dpiScale, [this, wid, wPtr](int id) {
                     if (id == 4 && wPtr) {
                         BeginEditNote(*wPtr);
+                    } else if (id == 6 && wPtr) {
+                        ToggleLaunchpadCollapsed(*wPtr);
                     } else if (id == 5 && wPtr) {
                         // 手动刷新时重试此前失败的图标并强制重扫桌面目录。
                         wPtr->launchIconFailed.clear();
                         RefreshLaunchpadItems(*wPtr, true);
-                        RedrawWidget(*wPtr);
+                        if (!wPtr->launchAnimActive) RedrawWidget(*wPtr);
                     } else if (id == 1 && m_weather) {
                         m_weather->RequestRefresh(m_weatherCity, true);
                     } else if (id == 2 && m_callbacks.onOpenWidgetManager) {
@@ -1225,34 +1408,50 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
             const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
             const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
 
-            // 桌面启动台：点击图标格子在松手时打开；点击空白/标题区域仍可拖动整个组件。
+            // 桌面启动台：折叠态点击右侧区域展开，展开态点击右上角按钮折叠；图标松手打开，空白可拖动。
             if (w.cfg.type == L"launchpad") {
-                const int totalRows =
-                    static_cast<int>((w.launchItems.size() + kLaunchCols - 1) / kLaunchCols);
-                const int maxStart = std::max(0, totalRows - kLaunchRows);
-                if (maxStart > 0) {
-                    if (w.launchPrevRect.Contains(lx, ly)) {
-                        if (w.launchScrollRow > 0) {
-                            --w.launchScrollRow;
-                            w.launchHover = -1;
-                            RedrawWidget(w);
-                        }
+                if (w.launchCollapsed) {
+                    if (lx >= w.launchExpandHitMinX && ly >= 0.0f &&
+                        ly <= LaunchpadWidgetLogic::kCollapsedHeightDip) {
+                        ToggleLaunchpadCollapsed(w);
                         return 0;
                     }
-                    if (w.launchNextRect.Contains(lx, ly)) {
-                        if (w.launchScrollRow < maxStart) {
-                            ++w.launchScrollRow;
-                            w.launchHover = -1;
-                            RedrawWidget(w);
-                        }
+                } else {
+                    const RectF togHit{w.launchToggleRect.x - 4.0f, w.launchToggleRect.y - 4.0f,
+                                       w.launchToggleRect.w + 8.0f, w.launchToggleRect.h + 8.0f};
+                    if (togHit.Contains(lx, ly)) {
+                        ToggleLaunchpadCollapsed(w);
                         return 0;
                     }
-                }
-                const int index = HitTestLaunchpadItem(w, lx, ly);
-                if (index >= 0) {
-                    w.launchPressed = index;
-                    SetCapture(hwnd);
-                    return 0;
+                    if (!w.launchAnimActive) {
+                        const int totalRows =
+                            static_cast<int>((w.launchItems.size() + kLaunchCols - 1) / kLaunchCols);
+                        const int maxStart = std::max(0, totalRows - kLaunchRows);
+                        if (maxStart > 0) {
+                            if (w.launchPrevRect.Contains(lx, ly)) {
+                                if (w.launchScrollRow > 0) {
+                                    --w.launchScrollRow;
+                                    w.launchHover = -1;
+                                    RedrawWidget(w);
+                                }
+                                return 0;
+                            }
+                            if (w.launchNextRect.Contains(lx, ly)) {
+                                if (w.launchScrollRow < maxStart) {
+                                    ++w.launchScrollRow;
+                                    w.launchHover = -1;
+                                    RedrawWidget(w);
+                                }
+                                return 0;
+                            }
+                        }
+                        const int index = HitTestLaunchpadItem(w, lx, ly);
+                        if (index >= 0) {
+                            w.launchPressed = index;
+                            SetCapture(hwnd);
+                            return 0;
+                        }
+                    }
                 }
             }
 
@@ -1331,13 +1530,26 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
 
         case WM_MOUSEMOVE: {
             if (w.cfg.type == L"launchpad") {
+                TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+                TrackMouseEvent(&tme);
                 const float padDip = w.glass.ShadowPadPx() / m_dpiScale;
                 const float lx = static_cast<float>(GET_X_LPARAM(lParam)) / m_dpiScale - padDip;
                 const float ly = static_cast<float>(GET_Y_LPARAM(lParam)) / m_dpiScale - padDip;
-                const int hover = HitTestLaunchpadItem(w, lx, ly);
-                if (hover != w.launchHover) {
+                bool toggleHover = false;
+                int hover = -1;
+                if (w.launchCollapsed) {
+                    toggleHover = (lx >= w.launchExpandHitMinX && ly >= 0.0f &&
+                                   ly <= LaunchpadWidgetLogic::kCollapsedHeightDip);
+                } else if (!w.launchAnimActive) {
+                    const RectF togHit{w.launchToggleRect.x - 4.0f, w.launchToggleRect.y - 4.0f,
+                                       w.launchToggleRect.w + 8.0f, w.launchToggleRect.h + 8.0f};
+                    toggleHover = togHit.Contains(lx, ly);
+                    hover = HitTestLaunchpadItem(w, lx, ly);
+                }
+                if (hover != w.launchHover || toggleHover != w.launchToggleHover) {
                     w.launchHover = hover;
-                    RedrawWidget(w);
+                    w.launchToggleHover = toggleHover;
+                    if (!w.launchAnimActive) RedrawWidget(w);
                 }
             }
             if (w.mouseDown) {
@@ -1359,8 +1571,17 @@ LRESULT DesktopWidgetsWindow::HandleMessage(HWND hwnd, WidgetInstance& w, UINT m
             return 0;
         }
 
+        case WM_MOUSELEAVE:
+            if (w.cfg.type == L"launchpad" && (w.launchHover != -1 || w.launchToggleHover)) {
+                w.launchHover = -1;
+                w.launchToggleHover = false;
+                if (!w.launchAnimActive) RedrawWidget(w);
+            }
+            return 0;
+
         case WM_MOUSEWHEEL:
             if (w.cfg.type == L"launchpad") {
+                if (w.launchCollapsed || w.launchAnimActive) return 0;
                 const int totalRows =
                     static_cast<int>((w.launchItems.size() + kLaunchCols - 1) / kLaunchCols);
                 const int maxStart = std::max(0, totalRows - kLaunchRows);

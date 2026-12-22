@@ -33,6 +33,7 @@ class DesktopWidgetsWindow {
 public:
     struct Callbacks {
         std::function<void(const std::wstring& id, float xDip, float yDip)> onWidgetMoved;
+        std::function<void(const std::wstring& id, bool collapsed)> onWidgetCollapsed;
         std::function<void(const std::wstring& id)> onRemoveWidget;
         std::function<void()> onOpenWidgetManager;
         std::function<void(const std::wstring& note)> onNoteChanged;
@@ -47,8 +48,10 @@ public:
     void Initialize(HINSTANCE hInst, CompositionHost& host, GraphicsDevice& gfx, WeatherService& weather,
                     MediaSession& media, ContextMenuWindow& contextMenu, Callbacks callbacks);
     void Configure(bool enabled, const std::vector<WidgetConfig>& widgets, const std::wstring& weatherCity,
-                   const std::wstring& quickNote, HMONITOR monitor, float dpiScale, const Theme& theme);
+                   const std::wstring& quickNote, float launchpadOpacity, HMONITOR monitor, float dpiScale,
+                   const Theme& theme);
     void ApplyTheme(const Theme& theme);
+    void SetLaunchpadOpacity(float opacity);
     void SyncQuickNote(const std::wstring& quickNote);
     void EnsureAboveDesktop();
     size_t ActiveWidgetCount() const;
@@ -117,6 +120,15 @@ private:
         std::unordered_set<std::wstring> launchIconFailed;
         RectF launchPrevRect{};
         RectF launchNextRect{};
+        RectF launchToggleRect{};
+        float launchExpandHitMinX = 368.0f;
+        bool launchCollapsed = false;
+        bool launchToggleHover = false;
+        bool launchAnimActive = false;
+        float launchAnimStartH = 384.0f;
+        float launchAnimTargetH = 384.0f;
+        float launchCurrentH = 384.0f;
+        ULONGLONG launchAnimStartTick = 0;
     };
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -127,6 +139,9 @@ private:
     void DestroyAllInstances();
     void CreateInstance(const WidgetConfig& cfg);
     void RedrawWidget(WidgetInstance& w);
+    void ApplyLaunchpadOpacity(WidgetInstance& w);
+    void ToggleLaunchpadCollapsed(WidgetInstance& w);
+    void StepLaunchpadAnimation(WidgetInstance& w);
     bool RefreshLaunchpadItems(WidgetInstance& w, bool force = false);
     void RequestLaunchpadIcons(WidgetInstance& w);
     int HitTestLaunchpadItem(const WidgetInstance& w, float lx, float ly) const;
@@ -146,6 +161,7 @@ private:
     bool m_enabled = false;
     Theme m_theme{};
     float m_dpiScale = 1.0f;
+    float m_launchpadOpacity = 1.0f;
     HMONITOR m_monitor = nullptr;
     int m_monLeftPx = 0;
     int m_monTopPx = 0;

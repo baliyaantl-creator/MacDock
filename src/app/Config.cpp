@@ -245,6 +245,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
 
     cfg.desktopWidgetsEnabled = ReadBoolOr(root, L"desktopWidgetsEnabled", cfg.desktopWidgetsEnabled);
     cfg.weatherCity = ReadStringOr(root, L"weatherCity", L"");
+    cfg.launchpadOpacity = ReadFloatOr(root, L"launchpadOpacity", cfg.launchpadOpacity, 0.0f, 1.0f);
     cfg.quickNote = ReadStringOr(root, L"quickNote", CreateDefaultConfig().quickNote);
 
     if (root.HasKey(L"widgets")) {
@@ -259,6 +260,7 @@ DockConfig DockConfig::LoadOrCreateDefault() {
                 wc.x = ReadFloatOr(w, L"x", 40.0f, 0.0f, 3840.0f);
                 wc.y = ReadFloatOr(w, L"y", 56.0f, 0.0f, 2160.0f);
                 wc.enabled = ReadBoolOr(w, L"enabled", true);
+                wc.collapsed = ReadBoolOr(w, L"collapsed", false);
                 if (!wc.id.empty()) cfg.widgets.push_back(std::move(wc));
             }
         }
@@ -415,6 +417,7 @@ bool DockConfig::Save() const {
 
     root.Insert(L"desktopWidgetsEnabled", JsonValue::CreateBooleanValue(desktopWidgetsEnabled));
     root.Insert(L"weatherCity", JsonValue::CreateStringValue(weatherCity));
+    root.Insert(L"launchpadOpacity", JsonValue::CreateNumberValue(launchpadOpacity));
     root.Insert(L"quickNote", JsonValue::CreateStringValue(quickNote));
 
     JsonArray wArr;
@@ -425,6 +428,7 @@ bool DockConfig::Save() const {
         o.Insert(L"x", JsonValue::CreateNumberValue(w.x));
         o.Insert(L"y", JsonValue::CreateNumberValue(w.y));
         o.Insert(L"enabled", JsonValue::CreateBooleanValue(w.enabled));
+        o.Insert(L"collapsed", JsonValue::CreateBooleanValue(w.collapsed));
         wArr.Append(o);
     }
     root.Insert(L"widgets", wArr);

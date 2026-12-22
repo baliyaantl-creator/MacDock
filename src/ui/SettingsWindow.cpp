@@ -30,6 +30,7 @@ constexpr int kCtrlCornerRadius = 103;
 constexpr int kCtrlBlurRadius = 104;
 constexpr int kCtrlGlassOpacity = 105;
 constexpr int kCtrlStageMaxGroups = 106;
+constexpr int kCtrlLaunchpadOpacity = 107;
 
 // Segments
 constexpr int kCtrlDockPosition = 201;
@@ -335,8 +336,13 @@ void SettingsWindow::BuildLayout() {
         addToggle(kCtrlWidgetBattery, L"6. 电池健康组件（电量圆环与预计充满所需时间）");
         addToggle(kCtrlWidgetMusic, L"7. 黑胶音乐歌词组件（专辑唱片、实时同步歌词与切歌）");
         addToggle(kCtrlWidgetPomodoro, L"8. 专注番茄钟组件（25:00 环形倒计时，点击开始/暂停/重置）");
-        addToggle(kCtrlWidgetLaunchpad, L"9. 桌面启动台组件（显示桌面快捷方式与文件夹，单击打开）");
+        addToggle(kCtrlWidgetLaunchpad, L"9. 桌面启动台组件（快捷方式/文件夹，支持右侧折叠为小条）");
         endCard(c0);
+
+        addSection(L"桌面启动台外观");
+        float cLaunch = beginCard();
+        addSlider(kCtrlLaunchpadOpacity, L"背景不透明度", 0.0f, 1.0f, 0.01f);
+        endCard(cLaunch);
 
         addSection(L"天气组件城市定位");
         float c1 = beginCard();
@@ -479,6 +485,7 @@ float SettingsWindow::GetSliderValue(int id) const {
         case kCtrlBlurRadius: return m_config.blurRadius;
         case kCtrlGlassOpacity: return m_config.glassOpacity;
         case kCtrlStageMaxGroups: return static_cast<float>(m_config.stageManagerMaxGroups);
+        case kCtrlLaunchpadOpacity: return m_config.launchpadOpacity;
         default: return 0.0f;
     }
 }
@@ -491,6 +498,7 @@ void SettingsWindow::SetSliderValue(int id, float value, bool persist) {
         case kCtrlBlurRadius: m_config.blurRadius = value; break;
         case kCtrlGlassOpacity: m_config.glassOpacity = value; break;
         case kCtrlStageMaxGroups: m_config.stageManagerMaxGroups = static_cast<int>(std::lround(value)); break;
+        case kCtrlLaunchpadOpacity: m_config.launchpadOpacity = value; break;
         default: return;
     }
     if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, persist);
@@ -508,6 +516,7 @@ std::wstring SettingsWindow::FormatSliderValue(int id, float value) const {
             swprintf_s(buf, L"%.2fx", value);
             break;
         case kCtrlGlassOpacity:
+        case kCtrlLaunchpadOpacity:
             swprintf_s(buf, L"%.0f%%", value * 100.0f);
             break;
         case kCtrlStageMaxGroups:
@@ -1176,6 +1185,7 @@ LRESULT SettingsWindow::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     case kCtrlResetWidgets:
                         m_config.widgets = DockConfig::DefaultWidgets();
                         m_config.desktopWidgetsEnabled = true;
+                        m_config.launchpadOpacity = 1.0f;
                         if (m_callbacks.onConfigChanged) m_callbacks.onConfigChanged(m_config, true);
                         BuildLayout();
                         RedrawContent();
