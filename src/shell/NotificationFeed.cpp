@@ -198,51 +198,219 @@ std::wstring FriendlyHandlerName(const std::wstring& primaryId) {
     return s.empty() ? L"系统通知" : s;
 }
 
+uint64_t NormalizeNotificationId(uint32_t rawId) {
+    return 0x100000000ull | static_cast<uint64_t>(rawId);
+}
+
+uint32_t CandidateWinRtId(const SystemNotificationItem& item) {
+    if (item.winrtId != 0) return item.winrtId;
+    if (item.id > 0 && (item.id >> 32) <= 1ull) {
+        return static_cast<uint32_t>(item.id & 0xFFFFFFFFull);
+    }
+    return 0;
+}
+
 bool TryReadWinRtNotifications(const wunm::UserNotificationListener& listener,
-                               std::vector<SystemNotificationItem>& out) {
+                               std::vector<SystemNotificationItem>& out,
+                               int* outAccess = nullptr,
+                               uint32_t* outHr = nullptr) {
+    if (outAccess) *outAccess = -1;
+    if (outHr) *outHr = 0;
     if (!listener) return false;
     try {
         const auto status = listener.GetAccessStatus();
+        if (outAccess) *outAccess = static_cast<int>(status);
         if (status != wunm::UserNotificationListenerAccessStatus::Allowed) return false;
 
         const auto list = listener.GetNotificationsAsync(wun::NotificationKinds::Toast).get();
         if (!list) return false;
         for (const auto& n : list) {
+            uint32_t rawId = 0;
+            try {
+                rawId = n.Id();
+            } catch (...) {
+                continue;
+            }
             SystemNotificationItem item;
-            item.winrtId = n.Id();
-            item.id = 0x100000000ull | static_cast<uint64_t>(n.Id());
-            if (const auto app = n.AppInfo()) {
-                if (const auto disp = app.DisplayInfo()) {
-                    item.appName = std::wstring(disp.DisplayName());
+            item.winrtId = rawId;
+            item.id = NormalizeNotificationId(rawId);
+            try {
+                if (const auto app = n.AppInfo()) {
+                    if (const auto disp = app.DisplayInfo()) {
+                        item.appName = std::wstring(disp.DisplayName());
+                    }
                 }
+            } catch (...) {
             }
             if (item.appName.empty()) item.appName = L"系统通知";
-            item.arrivalFileTime = n.CreationTime().time_since_epoch().count();
+            try {
+                item.arrivalFileTime = n.CreationTime().time_since_epoch().count();
+            } catch (...) {
+                item.arrivalFileTime = 0;
+            }
             item.timeText = FormatFileTimeShort(item.arrivalFileTime);
 
-            if (const auto notif = n.Notification()) {
-                if (const auto visual = notif.Visual()) {
-                    if (const auto binding = visual.GetBinding(wun::KnownNotificationBindings::ToastGeneric())) {
-                        const auto texts = binding.GetTextElements();
-                        for (uint32_t i = 0; i < texts.Size(); ++i) {
-                            const std::wstring t(texts.GetAt(i).Text());
-                            if (t.empty()) continue;
-                            if (item.title.empty()) item.title = t;
-                            else {
-                                if (!item.body.empty()) item.body += L" · ";
-                                item.body += t;
+            try {
+                if (const auto notif = n.Notification()) {
+                    if (const auto visual = notif.Visual()) {
+                        if (const auto binding = visual.GetBinding(wun::KnownNotificationBindings::ToastGeneric())) {
+                            const auto texts = binding.GetTextElements();
+                            for (uint32_t i = 0; i < texts.Size(); ++i) {
+                                const std::wstring t(texts.GetAt(i).Text());
+                                if (t.empty()) continue;
+                                if (item.title.empty()) item.title = t;
+                                else {
+                                    if (!item.body.empty()) item.body += L" · ";
+                                    item.body += t;
+                                }
                             }
                         }
                     }
                 }
+            } catch (...) {
             }
             if (!item.title.empty() || !item.body.empty()) {
                 out.push_back(std::move(item));
             }
         }
         return true;
-    } catch (...) {
+    } catch (const winrt::hresult_error& e) {
+        if (outHr) *outHr = static_cast<uint32_t>(e.code().value);
         return false;
+    } catch (...) {
+        if (outHr) *outHr = static_cast<uint32_t>(E_FAIL);
+        return false;
+    }
+}
+
+void ClearAllWindowsNotifications(const wunm::UserNotificationListener& listener,
+                                  const std::vector<uint32_t>& hintIds) {
+    if (!listener) {
+        LOG(L"NotificationFeed: ClearAll skipped (listener=null, hint=%zu)", hintIds.size());
+        return;
+    }
+
+    int access = -1;
+    try {
+        access = static_cast<int>(listener.GetAccessStatus());
+    } catch (const winrt::hresult_error& e) {
+        LOG(L"NotificationFeed: ClearAll GetAccessStatus failed hr=0x%08X",
+            static_cast<uint32_t>(e.code().value));
+        return;
+    } catch (...) {
+        LOG(L"NotificationFeed: ClearAll GetAccessStatus failed");
+        return;
+    }
+    if (access != static_cast<int>(wunm::UserNotificationListenerAccessStatus::Allowed)) {
+        LOG(L"NotificationFeed: ClearAll skipped (access=%d, hint=%zu)", access, hintIds.size());
+        return;
+    }
+
+    bool clearOk = false;
+    uint32_t clearHr = 0;
+    try {
+        listener.ClearNotifications();
+        clearOk = true;
+    } catch (const winrt::hresult_error& e) {
+        clearHr = static_cast<uint32_t>(e.code().value);
+    } catch (...) {
+        clearHr = static_cast<uint32_t>(E_FAIL);
+    }
+
+    // 非打包 Win32 进程调用 ClearNotifications() 在部分 Windows 版本上可能抛异常或静默无效；
+    // 复查 GetNotificationsAsync(Toast)，对仍残留的系统通知逐条调用 RemoveNotification(id) 兜底清除。
+    std::unordered_set<uint32_t> remainingIds;
+    bool listOk = false;
+    try {
+        const auto list = listener.GetNotificationsAsync(wun::NotificationKinds::Toast).get();
+        if (list) {
+            listOk = true;
+            for (const auto& n : list) {
+                try {
+                    remainingIds.insert(n.Id());
+                } catch (...) {
+                }
+            }
+        }
+    } catch (const winrt::hresult_error& e) {
+        LOG(L"NotificationFeed: ClearAll verify list failed hr=0x%08X",
+            static_cast<uint32_t>(e.code().value));
+    } catch (...) {
+    }
+
+    const size_t remainingBefore = remainingIds.size();
+    if (!clearOk || !listOk) {
+        for (uint32_t id : hintIds) {
+            if (id != 0) remainingIds.insert(id);
+        }
+    }
+
+    size_t removed = 0;
+    size_t failed = 0;
+    uint32_t lastRemoveHr = 0;
+    for (uint32_t id : remainingIds) {
+        try {
+            listener.RemoveNotification(id);
+            ++removed;
+        } catch (const winrt::hresult_error& e) {
+            ++failed;
+            lastRemoveHr = static_cast<uint32_t>(e.code().value);
+        } catch (...) {
+            ++failed;
+            lastRemoveHr = static_cast<uint32_t>(E_FAIL);
+        }
+    }
+
+    size_t remainingAfter = remainingBefore;
+    if (removed > 0 || !listOk) {
+        try {
+            const auto after = listener.GetNotificationsAsync(wun::NotificationKinds::Toast).get();
+            remainingAfter = after ? static_cast<size_t>(after.Size()) : 0;
+        } catch (...) {
+        }
+    }
+
+    LOG(L"NotificationFeed: ClearAll access=%d clearOk=%d clearHr=0x%08X listOk=%d "
+        L"remainingBefore=%zu hint=%zu removed=%zu failed=%zu lastRemoveHr=0x%08X remainingAfter=%zu",
+        access, clearOk ? 1 : 0, clearHr, listOk ? 1 : 0, remainingBefore, hintIds.size(), removed,
+        failed, lastRemoveHr, remainingAfter);
+}
+
+void DismissWindowsNotifications(const wunm::UserNotificationListener& listener,
+                                 const std::vector<uint32_t>& ids) {
+    if (ids.empty()) return;
+    if (!listener) {
+        LOG(L"NotificationFeed: Dismiss skipped (listener=null, count=%zu)", ids.size());
+        return;
+    }
+    try {
+        const auto status = listener.GetAccessStatus();
+        if (status != wunm::UserNotificationListenerAccessStatus::Allowed) {
+            LOG(L"NotificationFeed: Dismiss skipped (access=%d, count=%zu)",
+                static_cast<int>(status), ids.size());
+            return;
+        }
+    } catch (...) {
+        return;
+    }
+
+    std::unordered_set<uint32_t> uniqueIds(ids.begin(), ids.end());
+    size_t failed = 0;
+    uint32_t lastHr = 0;
+    for (uint32_t id : uniqueIds) {
+        if (id == 0) continue;
+        try {
+            listener.RemoveNotification(id);
+        } catch (const winrt::hresult_error& e) {
+            ++failed;
+            lastHr = static_cast<uint32_t>(e.code().value);
+        } catch (...) {
+            ++failed;
+            lastHr = static_cast<uint32_t>(E_FAIL);
+        }
+    }
+    if (failed > 0) {
+        LOG(L"NotificationFeed: Dismiss failed=%zu/%zu lastHr=0x%08X", failed, uniqueIds.size(), lastHr);
     }
 }
 
@@ -290,7 +458,9 @@ void ReadWpnDatabaseFallback(const std::wstring& srcDb, std::vector<SystemNotifi
                 if (title.empty() && body.empty()) continue;
 
                 SystemNotificationItem item;
-                item.id = rowId;
+                item.id = (rowId > 0 && rowId <= 0xFFFFFFFFull)
+                              ? NormalizeNotificationId(static_cast<uint32_t>(rowId))
+                              : rowId;
                 item.appName = FriendlyHandlerName(
                     appUtf8 ? Str::FromUtf8(reinterpret_cast<const char*>(appUtf8)) : L"");
                 item.title = std::move(title);
@@ -510,32 +680,44 @@ void NotificationFeed::WorkerLoop(const std::shared_ptr<SharedState>& state) {
     };
     auto connectListener = [&]() {
         revokeListener();
+        int access = -1;
+        uint32_t errHr = 0;
         try {
             listener = wunm::UserNotificationListener::Current();
-            if (listener && listener.GetAccessStatus() == wunm::UserNotificationListenerAccessStatus::Allowed) {
-                std::weak_ptr<SharedState> weakState = state;
-                try {
-                    changedTok = listener.NotificationChanged([weakState](const auto&, const auto&) {
-                        if (auto s = weakState.lock()) {
-                            {
-                                std::lock_guard<std::mutex> lock(s->wakeMutex);
-                                s->pendingRefresh = true;
-                                s->forceRefresh = true;
+            if (listener) {
+                access = static_cast<int>(listener.GetAccessStatus());
+                if (access == static_cast<int>(wunm::UserNotificationListenerAccessStatus::Allowed)) {
+                    std::weak_ptr<SharedState> weakState = state;
+                    try {
+                        changedTok = listener.NotificationChanged([weakState](const auto&, const auto&) {
+                            if (auto s = weakState.lock()) {
+                                {
+                                    std::lock_guard<std::mutex> lock(s->wakeMutex);
+                                    s->pendingRefresh = true;
+                                    s->forceRefresh = true;
+                                }
+                                s->wakeCv.notify_one();
                             }
-                            s->wakeCv.notify_one();
-                        }
-                    });
-                } catch (...) {
-                    changedTok = {};
+                        });
+                    } catch (...) {
+                        changedTok = {};
+                    }
                 }
             }
+        } catch (const winrt::hresult_error& e) {
+            errHr = static_cast<uint32_t>(e.code().value);
+            listener = nullptr;
         } catch (...) {
+            errHr = static_cast<uint32_t>(E_FAIL);
             listener = nullptr;
         }
+        LOG(L"NotificationFeed: listener connected access=%d subscribed=%d errHr=0x%08X",
+            access, changedTok.value != 0 ? 1 : 0, errHr);
     };
     connectListener();
 
     auto lastFetch = std::chrono::steady_clock::time_point{};
+    int lastWinRtState = -1;  // -1=unknown, 0=fallback, 1=ok
 
     while (!state->shuttingDown.load()) {
         bool doReset = false;
@@ -568,17 +750,12 @@ void NotificationFeed::WorkerLoop(const std::shared_ptr<SharedState>& state) {
             connectListener();
         }
 
-        if (doClearAll && listener) {
-            try {
-                listener.ClearNotifications();
-            } catch (...) {
-            }
-        } else if (!dismissIds.empty() && listener) {
-            for (uint32_t id : dismissIds) {
-                try {
-                    listener.RemoveNotification(id);
-                } catch (...) {
-                }
+        if (doClearAll || !dismissIds.empty()) {
+            if (!listener) connectListener();
+            if (doClearAll) {
+                ClearAllWindowsNotifications(listener, dismissIds);
+            } else {
+                DismissWindowsNotifications(listener, dismissIds);
             }
         }
 
@@ -592,8 +769,18 @@ void NotificationFeed::WorkerLoop(const std::shared_ptr<SharedState>& state) {
         lastFetch = now;
 
         std::vector<SystemNotificationItem> fresh;
-        if (!TryReadWinRtNotifications(listener, fresh)) {
+        int winrtAccess = -1;
+        uint32_t winrtHr = 0;
+        const bool winrtOk = TryReadWinRtNotifications(listener, fresh, &winrtAccess, &winrtHr);
+        if (!winrtOk) {
+            if (lastWinRtState != 0) {
+                LOG(L"NotificationFeed: WinRT read unavailable (access=%d hr=0x%08X), using WPN DB fallback",
+                    winrtAccess, winrtHr);
+                lastWinRtState = 0;
+            }
             ReadWpnDatabaseFallback(wpnDbPath, fresh);
+        } else {
+            lastWinRtState = 1;
         }
 
         if (state->shuttingDown.load()) break;
@@ -657,10 +844,13 @@ void NotificationFeed::Dismiss(uint64_t id) {
         m_state->dismissedIds.insert(id);
         for (auto it = m_state->items.begin(); it != m_state->items.end(); ++it) {
             if (it->id == id) {
-                winrtId = it->winrtId;
+                winrtId = CandidateWinRtId(*it);
                 m_state->items.erase(it);
                 break;
             }
+        }
+        if (winrtId == 0 && id > 0 && (id >> 32) <= 1ull) {
+            winrtId = static_cast<uint32_t>(id & 0xFFFFFFFFull);
         }
     }
     if (winrtId != 0) {
@@ -675,22 +865,33 @@ void NotificationFeed::Dismiss(uint64_t id) {
 
 void NotificationFeed::ClearAll() {
     if (!m_state) return;
-    bool hadWinRt = false;
+    std::vector<uint32_t> candidateIds;
     {
         std::lock_guard<std::mutex> lock(m_state->mutex);
+        candidateIds.reserve(m_state->items.size() + m_state->pendingBanners.size());
         for (const auto& it : m_state->items) {
             m_state->dismissedIds.insert(it.id);
-            if (it.winrtId != 0) hadWinRt = true;
+            if (const uint32_t wid = CandidateWinRtId(it); wid != 0) {
+                candidateIds.push_back(wid);
+            }
+        }
+        for (const auto& it : m_state->pendingBanners) {
+            m_state->dismissedIds.insert(it.id);
+            if (const uint32_t wid = CandidateWinRtId(it); wid != 0) {
+                candidateIds.push_back(wid);
+            }
         }
         m_state->items.clear();
         m_state->pendingBanners.clear();
     }
-    if (hadWinRt) {
-        EnsureWorkerStarted();
-        {
-            std::lock_guard<std::mutex> lock(m_state->wakeMutex);
-            m_state->pendingClearAll = true;
-        }
-        m_state->wakeCv.notify_one();
+    // 无论当前通知列表来自 WinRT 还是 WPN DB 兜底（甚至尚未完成首轮刷新），
+    // 都同步通知常驻线程清空 Windows 通知中心，避免重启或打开操作中心后旧消息重新弹出。
+    EnsureWorkerStarted();
+    {
+        std::lock_guard<std::mutex> lock(m_state->wakeMutex);
+        m_state->pendingClearAll = true;
+        m_state->pendingDismissWinrtIds.insert(m_state->pendingDismissWinrtIds.end(),
+                                               candidateIds.begin(), candidateIds.end());
     }
+    m_state->wakeCv.notify_one();
 }
