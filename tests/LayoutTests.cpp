@@ -349,6 +349,10 @@ void TestMacAppIconsAndV31Features() {
         CHECK(Near(LaunchpadWidgetLogic::EffectiveShellOpacity(0.0f, false), 0.0f));
         CHECK(LaunchpadWidgetLogic::EffectiveShellOpacity(0.0f, true) >= 0.35f);
         CHECK(Near(LaunchpadWidgetLogic::EffectivePlateOpacity(0.65f, true), 0.65f));
+
+        // 实时设置必须在配置对象被替换前识别透明度变化，否则更新分支永远不会执行。
+        CHECK(!LaunchpadWidgetLogic::OpacityChanged(0.50f, 0.5005f));
+        CHECK(LaunchpadWidgetLogic::OpacityChanged(0.50f, 0.65f));
     }
 }
 
