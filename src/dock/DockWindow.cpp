@@ -9,6 +9,7 @@
 #include "shell/Launcher.h"
 #include "shell/SystemAudio.h"
 #include "shell/SystemControl.h"
+#include "ui/LaunchpadWidgetLogic.h"
 #include "ui/MacAppIcons.h"
 
 #ifndef DWMWA_USE_HOSTBACKDROPBRUSH
@@ -631,6 +632,8 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
     const bool taskbarChanged = (updated.taskbarMode != m_config.taskbarMode);
     const bool hideChanged = (updated.smartHide != m_config.smartHide) ||
                              (updated.hideOnFullscreen != m_config.hideOnFullscreen);
+    const bool launchpadOpacityChanged =
+        LaunchpadWidgetLogic::OpacityChanged(m_config.launchpadOpacity, updated.launchpadOpacity);
     const bool plateChanged = (std::fabs(updated.iconSize - m_config.iconSize) > 0.01f) ||
                               (std::fabs(updated.cornerRadius - m_config.cornerRadius) > 0.01f) ||
                               (std::fabs(updated.magnification - m_config.magnification) > 0.01f) ||
@@ -673,8 +676,6 @@ void DockWindow::ApplyLiveConfig(const DockConfig& updated, bool persist) {
         if (musicIdx >= 0) RenderMusicSlotSurface(*m_items[musicIdx], m_mediaSession.Snapshot());
         if (m_config.taskbarMode == L"appbar") ApplyTaskbarMode();
     }
-    const bool launchpadOpacityChanged =
-        (std::fabs(updated.launchpadOpacity - m_config.launchpadOpacity) > 0.001f);
     if (taskbarChanged) ApplyTaskbarMode();
     if (suiteChanged) ApplySuiteModules();
     else if (launchpadOpacityChanged) m_desktopWidgets.SetLaunchpadOpacity(m_config.launchpadOpacity);

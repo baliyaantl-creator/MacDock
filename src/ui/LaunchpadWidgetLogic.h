@@ -16,6 +16,10 @@ constexpr float kExpandedRadiusDip = 24.0f;
 constexpr float kCollapsedRadiusDip = 22.0f;
 constexpr uint64_t kAnimDurationMs = 220;
 
+inline bool OpacityChanged(float previous, float next, float epsilon = 0.001f) {
+    return std::fabs(next - previous) > epsilon;
+}
+
 struct RectF {
     float x = 0.0f;
     float y = 0.0f;
