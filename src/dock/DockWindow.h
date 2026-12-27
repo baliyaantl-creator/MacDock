@@ -14,6 +14,7 @@
 #include "dock/DockPreviewWindow.h"
 #include "dock/DockTooltip.h"
 #include "dock/DockTrayPopupWindow.h"
+#include "dock/DockVisibility.h"
 #include "dock/StackPopupWindow.h"
 #include "island/DynamicIslandWindow.h"
 #include "render/CompositionHost.h"
@@ -120,7 +121,9 @@ private:
     void RefreshTrashIcon(bool hasItems);
     void SyncRunningApps();
     bool NeedsTrayResidentResync() const;
+    OcclusionState QueryOcclusion() const;
     void CheckOcclusion();
+    void RestoreDockWindows();
     void CheckMultiMonitorFollow();
     void PollBackgroundFeeds();
     void DispatchPendingNotifications();
@@ -327,13 +330,7 @@ private:
     StageDragHoverLogic m_extDragHover;
 
     // 智能隐藏 / 全屏避让状态
-    bool m_occludedHide = false;
     bool m_fullscreenActive = false;
-    bool m_revealActive = false;
-    bool m_revealPending = false;
-    // 从 Dock 启动/唤醒应用后强制收起，直到用户再次触边唤出 Dock。
-    bool m_postLaunchHide = false;
-    float m_revealHoldSec = 0.0f;
-    float m_hideCooldownSec = 0.0f;
+    DockVisibility m_visibility;
     Spring m_hideProgress{0.0f, 0.0f, 0.0f};
 };

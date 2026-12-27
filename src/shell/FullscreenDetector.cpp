@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "shell/FullscreenDetector.h"
+#include "shell/FullscreenGeometry.h"
 
 namespace {
 
@@ -39,10 +40,6 @@ bool IsTrueFullscreenWindow(HWND fg, HMONITOR monitor, const RECT& monRect) {
     if (IsIgnoredFullscreenOverlay(fg)) return false;
     if (MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST) != monitor) return false;
 
-    // 关键修复：普通最大化窗口（含无边框/自绘标题栏的 Electron/Qt/WPF 应用）同样带有 WS_MAXIMIZE，
-    // 而真正的无边框全屏游戏与 F11 浏览器全屏会去掉最大化状态直接覆盖显示器。
-    if (IsZoomed(fg)) return false;
-
     DWORD cloaked = 0;
     if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0) {
         return false;
@@ -52,27 +49,7 @@ bool IsTrueFullscreenWindow(HWND fg, HMONITOR monitor, const RECT& monRect) {
     if (!GetVisualWindowRect(fg, visRc) || visRc.right <= visRc.left || visRc.bottom <= visRc.top) {
         return false;
     }
-    const bool coversMonitor =
-        visRc.left <= monRect.left && visRc.top <= monRect.top &&
-        visRc.right >= monRect.right && visRc.bottom >= monRect.bottom;
-    if (!coversMonitor) return false;
-
-    const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-    const bool hasWindowChrome =
-        ((style & WS_CAPTION) == WS_CAPTION) || ((style & WS_THICKFRAME) != 0);
-
-    // 若窗口仍带标准框架样式但未最大化，仅当其客户区本身真正铺满整个显示器时才视作全屏。
-    if (hasWindowChrome) {
-        RECT clientRc{};
-        if (!GetClientRect(fg, &clientRc)) return false;
-        POINT tl{clientRc.left, clientRc.top};
-        POINT br{clientRc.right, clientRc.bottom};
-        if (!ClientToScreen(fg, &tl) || !ClientToScreen(fg, &br)) return false;
-        if (tl.x > monRect.left || tl.y > monRect.top || br.x < monRect.right || br.y < monRect.bottom) {
-            return false;
-        }
-    }
-    return true;
+    return FullscreenDetector::CoversMonitor(fg, visRc, monRect);
 }
 
 struct OcclusionQuery {
@@ -124,6 +101,22 @@ BOOL CALLBACK CheckOcclusionProc(HWND hwnd, LPARAM lParam) {
 }
 
 }  // namespace
+
+bool FullscreenDetector::CoversMonitor(HWND hwnd, const RECT& frame, const RECT& monitor) {
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const FullscreenGeometry::Style window{
+        IsZoomed(hwnd) != FALSE, (style & WS_POPUP) != 0, (style & (WS_CAPTION | WS_THICKFRAME)) != 0};
+    if (!FullscreenGeometry::CoversMonitor(frame, monitor, window)) return false;
+    if (!window.maximized && !window.framed) return true;
+
+    // 最大化的无框弹窗和保留框架样式的全屏窗口都要再核实客户区，避免只靠外框判定。
+    RECT client{};
+    if (!GetClientRect(hwnd, &client)) return false;
+    POINT tl{client.left, client.top};
+    POINT br{client.right, client.bottom};
+    if (!ClientToScreen(hwnd, &tl) || !ClientToScreen(hwnd, &br)) return false;
+    return FullscreenGeometry::CoversMonitor(RECT{tl.x, tl.y, br.x, br.y}, monitor, window);
+}
 
 OcclusionState FullscreenDetector::Detect(HMONITOR monitor, const RECT& dockScreenRectPx) {
     OcclusionState res{};

@@ -167,10 +167,10 @@ void MenuBarWindow::HandleTaskbarCreated() {
 }
 
 void MenuBarWindow::SetFullscreenHidden(bool hidden) {
-    if (!m_hwnd || !m_enabled || m_fullscreenHidden == hidden) return;
-    // 菜单/托盘抽屉正被使用时先不打断用户，下个轮询周期会再次检测
-    if (hidden && m_contextMenu && m_contextMenu->IsVisible()) return;
+    if (m_fullscreenHidden == hidden) return;
+    // 禁用期间也同步状态，重新启用时 Configure 才不会在游戏上方闪现或在桌面保持隐藏。
     m_fullscreenHidden = hidden;
+    if (!m_hwnd || !m_enabled) return;
     if (hidden) {
         // 仅隐藏并移出屏幕顶部，不再注销 TopAppBar：
         // 真正的全屏应用覆盖整个物理显示器（不受 rcWork 影响）；若在全屏时注销 TopAppBar，

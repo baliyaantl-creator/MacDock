@@ -1,6 +1,7 @@
 #include "pch.h"
 
 #include "core/MathUtil.h"
+#include "shell/FullscreenDetector.h"
 #include "ui/WindowTrafficLights.h"
 
 WindowTrafficLights* WindowTrafficLights::s_instance = nullptr;
@@ -182,11 +183,8 @@ bool WindowTrafficLights::IsEligibleAppWindow(HWND hwnd) const {
     HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi{};
     mi.cbSize = sizeof(mi);
-    if (GetMonitorInfoW(mon, &mi)) {
-        if (wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
-            wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom && !IsZoomed(hwnd)) {
-            return false;
-        }
+    if (GetMonitorInfoW(mon, &mi) && FullscreenDetector::CoversMonitor(hwnd, wr, mi.rcMonitor)) {
+        return false;
     }
     return true;
 }
