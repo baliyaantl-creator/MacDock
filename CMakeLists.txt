@@ -72,3 +72,12 @@ target_link_libraries(LayoutTests PRIVATE
     d2d1 dwrite dwmapi gdi32 shlwapi propsys
     ole32 oleaut32 shell32 uuid advapi32 user32 windowscodecs winhttp wininet powrprof dxva2 windowsapp)
 add_test(NAME LayoutTests COMMAND LayoutTests)
+
+add_executable(FullscreenTests tests/FullscreenTests.cpp src/shell/FullscreenDetector.cpp)
+target_include_directories(FullscreenTests PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_compile_definitions(FullscreenTests PRIVATE
+    UNICODE _UNICODE NOMINMAX
+    _WIN32_WINNT=0x0A00 WINVER=0x0A00 NTDDI_VERSION=0x0A00000B)
+target_compile_options(FullscreenTests PRIVATE /W4 /permissive- /utf-8 /bigobj /EHsc /wd4100)
+target_link_libraries(FullscreenTests PRIVATE dwmapi shell32 user32)
+add_test(NAME FullscreenTests COMMAND FullscreenTests)

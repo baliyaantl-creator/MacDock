@@ -6,5 +6,7 @@ struct OcclusionState {
 };
 
 namespace FullscreenDetector {
+// 仅判断窗口样式和覆盖范围，调用方负责过滤不可见、非前台及系统窗口。
+bool CoversMonitor(HWND hwnd, const RECT& frame, const RECT& monitor);
 OcclusionState Detect(HMONITOR monitor, const RECT& dockScreenRectPx);
 }  // namespace FullscreenDetector

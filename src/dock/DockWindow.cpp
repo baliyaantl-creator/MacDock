@@ -442,12 +442,10 @@ void DockWindow::Create(HINSTANCE hInst, const DockConfig& config, WakeCallback 
     m_recycleBin.Register(m_renderHwnd, kRecycleMessage);
     RegisterExternalDropTarget();
 
-    ShowWindow(m_renderHwnd, SW_SHOWNOACTIVATE);
-    ShowWindow(m_inputHwnd, SW_SHOWNOACTIVATE);
-    SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-
     RebuildVisuals();
     ApplyTaskbarMode();
+    CheckOcclusion();
+    RestoreDockWindows();
     ApplySuiteModules();
 
     m_mediaSession.RequestRefresh();
@@ -1621,17 +1619,8 @@ void DockWindow::PollBackgroundFeeds() {
     DispatchPendingNotifications();
 }
 
-void DockWindow::CheckOcclusion() {
-    if (!m_config.smartHide && !m_config.hideOnFullscreen) {
-        if (!m_postLaunchHide && (m_occludedHide || m_fullscreenActive)) {
-            m_occludedHide = false;
-            m_fullscreenActive = false;
-            m_revealActive = false;
-            Wake();
-        }
-        m_menuBar.SetFullscreenHidden(false);
-        return;
-    }
+OcclusionState DockWindow::QueryOcclusion() const {
+    if (!m_config.smartHide && !m_config.hideOnFullscreen) return {};
 
     const int plateThick =
         static_cast<int>(std::ceil((m_config.iconSize + m_config.paddingY * 2.0f) * m_dpiScale));
@@ -1655,44 +1644,56 @@ void DockWindow::CheckOcclusion() {
         dockRect = {m_monitorRightPx - margin - plateThick, t, m_monitorRightPx, b};
     }
 
-    const OcclusionState st = FullscreenDetector::Detect(m_monitor, dockRect);
-    const bool exitedFullscreen = m_fullscreenActive && !st.fullscreen;
-    if (exitedFullscreen) {
-        // 退出全屏后清除启动隐藏锁，并刷新 TOPMOST Z-order（防止独占全屏游戏退出后打乱窗口层级）
-        m_postLaunchHide = false;
-        if (m_renderHwnd) {
-            SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-        if (m_inputHwnd) {
-            SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-        m_lastInputRectPx = {};
+    return FullscreenDetector::Detect(m_monitor, dockRect);
+}
+
+void DockWindow::RestoreDockWindows() {
+    if (m_visibility.FullscreenHidden()) return;
+    constexpr UINT flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    if (m_renderHwnd) SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+    if (m_inputHwnd) SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0, flags);
+}
+
+void DockWindow::CheckOcclusion() {
+    const OcclusionState st = QueryOcclusion();
+    const bool wasHidden = m_visibility.FullscreenHidden();
+    const bool wantedHide = m_visibility.WantsHide();
+    const bool hideFullscreen = m_config.hideOnFullscreen && st.fullscreen;
+    m_visibility.SetOcclusion(hideFullscreen, m_config.smartHide && st.occluded);
+
+    const bool fullscreenChanged = m_fullscreenActive != st.fullscreen;
+    if (fullscreenChanged) {
+        LOG(L"Dock: fullscreen state %d -> %d (occluded=%d wantHide=%d)",
+            m_fullscreenActive ? 1 : 0, st.fullscreen ? 1 : 0, st.occluded ? 1 : 0,
+            m_visibility.WantsHide() ? 1 : 0);
+        m_fullscreenActive = st.fullscreen;
+        m_taskbar.SetFullscreenPaused(st.fullscreen);
     }
 
-    m_taskbar.SetFullscreenPaused(st.fullscreen);
-    // 顶部毛玻璃菜单栏与 Dock 共享同一套全屏检测：全屏游戏/视频时自动移出屏幕
-    m_menuBar.SetFullscreenHidden(m_config.hideOnFullscreen && st.fullscreen);
-
-    const bool wantHide = m_postLaunchHide ||
-                          (m_config.hideOnFullscreen && st.fullscreen) ||
-                          (m_config.smartHide && st.occluded);
-
-    if (wantHide != m_occludedHide || st.fullscreen != m_fullscreenActive || exitedFullscreen) {
-        if (st.fullscreen != m_fullscreenActive) {
-            LOG(L"Dock: fullscreen state %d -> %d (occluded=%d wantHide=%d)",
-                m_fullscreenActive ? 1 : 0, st.fullscreen ? 1 : 0, st.occluded ? 1 : 0,
-                wantHide ? 1 : 0);
-        }
-        m_occludedHide = wantHide;
-        m_fullscreenActive = st.fullscreen;
-        if (!wantHide) {
-            m_revealActive = false;
-            m_revealPending = false;
-            m_revealHoldSec = 0.0f;
-            m_hideCooldownSec = 0.0f;
-        }
+    if (hideFullscreen && !wasHidden) {
+        // 不能只把视觉层移出屏幕：智能隐藏时保留的 3px 输入热区仍会截获游戏的鼠标。
+        CancelDrag();
+        if (GetCapture() == m_inputHwnd) ReleaseCapture();
+        if (m_extDropActive) HandleExternalDragLeave();
+        m_pointerInside = false;
+        m_trackingLeave = false;
+        m_contextMenu.Hide();
+        m_preview.Hide();
+        m_musicPopup.Hide();
+        m_trayPopup.Hide();
+        m_stackPopup.Hide();
+        m_tooltip.HideImmediately();
+        m_hideProgress.Snap(1.0f);
+        m_lastInputRectPx = {};
+        ShowWindow(m_inputHwnd, SW_HIDE);
+        ShowWindow(m_renderHwnd, SW_HIDE);
+    } else if (wasHidden && !hideFullscreen) {
+        // 先按当前显示器和 Dock 方向重建热区，再恢复置顶，防止旧热区短暂拦截输入。
+        SyncInputWindowBounds(m_layout);
+        RestoreDockWindows();
+    }
+    m_menuBar.SetFullscreenHidden(hideFullscreen);
+    if (fullscreenChanged || wasHidden != hideFullscreen || wantedHide != m_visibility.WantsHide()) {
         Wake();
     }
 }
@@ -1708,6 +1709,7 @@ void DockWindow::CheckMultiMonitorFollow() {
         UpdateMonitorMetrics(curMon);
         RebuildPlate();
         ApplyTaskbarMode();
+        CheckOcclusion();
         ApplySuiteModules();
         Wake();
     }
@@ -2354,6 +2356,7 @@ void DockWindow::ActivateDockItemForDrag(size_t index) {
 }
 
 DWORD DockWindow::HandleExternalDragOver(POINT screenPt, const std::vector<std::wstring>& paths) {
+    if (!m_visibility.Reveal()) return DROPEFFECT_NONE;
     const bool hasFilePaths = !paths.empty();
     const float dipX = static_cast<float>(screenPt.x - m_windowLeftPx) / m_dpiScale;
     const float dipY = static_cast<float>(screenPt.y - m_windowTopPx) / m_dpiScale;
@@ -2362,8 +2365,6 @@ DWORD DockWindow::HandleExternalDragOver(POINT screenPt, const std::vector<std::
     m_pointerInside = true;
     m_extDropActive = true;
     m_extDropHasFilePaths = hasFilePaths;
-    m_revealActive = true;
-    m_postLaunchHide = false;
     m_preview.Hide();
     m_musicPopup.Hide();
 
@@ -3312,48 +3313,19 @@ bool DockWindow::Step(float dt) {
     const bool vertical = (ori != DockOrientation::Bottom);
 
     // 1. 智能隐藏 / 触边唤出状态机
-    const bool keepVisible =
-        !m_occludedHide || m_revealActive || m_dragPhase == DragPhase::Active || m_extDropActive ||
+    const float reqSec = std::max(0.0f, m_config.hideRevealDelayMs * 0.001f);
+    if (m_visibility.RevealDue(dt, reqSec)) {
+        // 触边延迟可能短于窗口同步/轮询周期；在真正唤出前重新确认前台游戏状态。
+        CheckOcclusion();
+        if (m_visibility.Pending() && m_visibility.Reveal()) RestoreDockWindows();
+    }
+    animating |= m_visibility.Pending();
+
+    const bool interacting = m_dragPhase == DragPhase::Active || m_extDropActive ||
         m_contextMenu.IsVisible() || m_preview.IsVisible() || m_musicPopup.IsVisible() ||
         m_trayPopup.IsVisible() || m_stackPopup.IsVisible();
-
-    if (m_occludedHide && !m_revealActive && m_revealPending) {
-        m_revealHoldSec += dt;
-        const float reqSec = std::max(0.0f, m_config.hideRevealDelayMs * 0.001f);
-        if (m_revealHoldSec >= reqSec) {
-            m_revealActive = true;
-            m_revealPending = false;
-            m_revealHoldSec = 0.0f;
-            // 用户已主动触边唤出 Dock，恢复常规智能隐藏行为，并确保窗口回到 TOPMOST 最顶层。
-            m_postLaunchHide = false;
-            if (m_renderHwnd) {
-                SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
-            if (m_inputHwnd) {
-                SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            }
-        } else {
-            animating = true;
-        }
-    }
-
-    if (m_occludedHide && m_revealActive && !m_pointerInside && m_dragPhase != DragPhase::Active &&
-        !m_extDropActive && !m_contextMenu.IsVisible() && !m_preview.IsVisible() &&
-        !m_musicPopup.IsVisible() && !m_trayPopup.IsVisible() && !m_stackPopup.IsVisible()) {
-        m_hideCooldownSec += dt;
-        if (m_hideCooldownSec >= 0.32f) {
-            m_revealActive = false;
-            m_hideCooldownSec = 0.0f;
-        } else {
-            animating = true;
-        }
-    } else {
-        m_hideCooldownSec = 0.0f;
-    }
-
-    m_hideProgress.target = keepVisible ? 0.0f : 1.0f;
+    animating |= m_visibility.StepCooldown(dt, m_pointerInside || interacting);
+    m_hideProgress.target = m_visibility.ShouldShow(interacting) ? 0.0f : 1.0f;
     const SpringParams hideParams = SpringParams::FromResponse(0.24f, 0.90f);
     animating |= m_hideProgress.Step(dt, hideParams, 0.002f);
 
@@ -3625,12 +3597,13 @@ void DockWindow::ApplyLayout(const DockLayoutResult& layout) {
 }
 
 void DockWindow::SyncInputWindowBounds(const DockLayoutResult& layout) {
+    if (m_visibility.FullscreenHidden()) return;
     LONG left = m_windowLeftPx + static_cast<LONG>(std::floor(layout.interactiveLeft * m_dpiScale));
     LONG top = m_windowTopPx + static_cast<LONG>(std::floor(layout.interactiveTop * m_dpiScale));
     LONG right = m_windowLeftPx + static_cast<LONG>(std::ceil(layout.interactiveRight * m_dpiScale));
     LONG bottom = m_windowTopPx + static_cast<LONG>(std::ceil(layout.interactiveBottom * m_dpiScale));
 
-    if (m_hideProgress.value > 0.80f && !m_revealActive) {
+    if (m_hideProgress.value > 0.80f && !m_visibility.Revealed()) {
         if (layout.orientation == DockOrientation::Bottom) {
             top = m_monitorBottomPx - 3;
             bottom = m_monitorBottomPx;
@@ -3653,12 +3626,7 @@ void DockWindow::SyncInputWindowBounds(const DockLayoutResult& layout) {
 }
 
 void DockWindow::BeginHideAfterLaunch() {
-    m_postLaunchHide = true;
-    m_occludedHide = true;
-    m_revealActive = true;
-    m_revealPending = false;
-    m_revealHoldSec = 0.0f;
-    m_hideCooldownSec = 0.0f;
+    m_visibility.BeginHideAfterLaunch();
     m_pointerInside = false;
     Wake();
 }
@@ -3742,14 +3710,7 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         // Explorer 重启后重建 SMTC 与系统通知 WinRT 订阅代理，避免缓存句柄失效导致不识别音乐/通知
         m_mediaSession.ResetConnection();
         m_notificationFeed.ResetConnection();
-        if (m_renderHwnd) {
-            SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
-        if (m_inputHwnd) {
-            SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        }
+        RestoreDockWindows();
         m_lastInputRectPx = {};
         m_desktopWidgets.EnsureAboveDesktop();
         RemoveTrayIcon();
@@ -3834,30 +3795,21 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                         cursor.y >= m_lastInputRectPx.top && cursor.y < m_lastInputRectPx.bottom;
                     if (!insideInput && m_pointerInside) {
                         m_pointerInside = false;
-                        m_revealPending = false;
-                        m_revealHoldSec = 0.0f;
+                        m_visibility.CancelPending();
                         Wake();
-                    } else if (insideInput && !m_pointerInside && m_occludedHide && !m_revealActive &&
-                               !m_fullscreenActive) {
+                    } else if (insideInput && !m_pointerInside && m_visibility.RequestReveal()) {
                         // 兜底：若边缘 WM_MOUSEMOVE 被防唤起护盾或其它置顶窗吞掉，仍按真实光标位置唤出 Dock
                         m_pointerDipX = static_cast<float>(cursor.x - m_windowLeftPx) / m_dpiScale;
                         m_pointerDipY = static_cast<float>(cursor.y - m_windowTopPx) / m_dpiScale;
                         m_pointerInside = true;
-                        m_revealPending = true;
                         Wake();
                     }
                 }
-                if (m_hideProgress.value > 0.80f && !m_revealActive && !m_fullscreenActive) {
-                    if (m_inputHwnd && IsWindow(m_inputHwnd) &&
-                        (GetWindowLongPtrW(m_inputHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
-                        SetWindowPos(m_inputHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    }
-                    if (m_renderHwnd && IsWindow(m_renderHwnd) &&
-                        (GetWindowLongPtrW(m_renderHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
-                        SetWindowPos(m_renderHwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-                    }
+                if (!m_visibility.FullscreenHidden() && m_hideProgress.value > 0.80f &&
+                    !m_visibility.Revealed() &&
+                    ((GetWindowLongPtrW(m_inputHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0 ||
+                     (GetWindowLongPtrW(m_renderHwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0)) {
+                    RestoreDockWindows();
                 }
                 if (m_fullscreenActive || (m_bgPollTick % 2) == 0) {
                     CheckOcclusion();
@@ -3918,6 +3870,7 @@ LRESULT DockWindow::HandleRenderMessage(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 }
 
 LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    if (m_visibility.FullscreenHidden() && msg >= WM_MOUSEFIRST && msg <= WM_MOUSELAST) return 0;
     switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
@@ -3934,9 +3887,7 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
             m_pointerDipY = static_cast<float>(pt.y - m_windowTopPx) / m_dpiScale;
             m_pointerInside = true;
 
-            if (m_occludedHide && !m_revealActive && !m_fullscreenActive) {
-                m_revealPending = true;
-            }
+            m_visibility.RequestReveal();
 
             if (m_dragPhase == DragPhase::Pending && m_pressedIndex >= 0 &&
                 static_cast<size_t>(m_pressedIndex) < m_items.size() &&
@@ -3956,8 +3907,7 @@ LRESULT DockWindow::HandleInputMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARA
 
         case WM_MOUSELEAVE:
             m_trackingLeave = false;
-            m_revealPending = false;
-            m_revealHoldSec = 0.0f;
+            m_visibility.CancelPending();
             if (m_dragPhase != DragPhase::Active) {
                 m_pointerInside = false;
                 m_pressedIndex = -1;
